@@ -1,0 +1,71 @@
+# ==============================================================================
+# CRACKER — .gitignore (Protects API keys, TLS private keys, DB logs & artifacts)
+# ==============================================================================
+
+# Secrets, API keys & local configuration
+wingman/config.yaml
+config.yaml
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*secret*
+*credentials*
+
+# Local runtime databases, session history, transcripts & certs
+wingman/data/
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp
+*.sqlite
+*.sqlite3
+*.db
+
+# Runner session cache & local UNIX control sockets
+.cracker-runner.json
+.cracker-runner-session.json
+*.sock
+
+# Python virtual environments & bytecode
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Node.js & Frontend build artifacts
+node_modules/
+wingman/web/dist/
+dist/
+build/
+*.tsbuildinfo
+.vite/
+npm-debug.log*
+
+# Compiled macOS native binaries
+runner/macos/SystemUIHelper
+runner/macos/DisplayServicesHelper
+runner/macos/CrackerOverlay
+*.dSYM/
+
+# Logs & temporary files
+*.log
+*.tmp
+*.swp
+*.swo
+*~
+
+# OS & IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

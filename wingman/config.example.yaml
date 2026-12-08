@@ -1,0 +1,62 @@
+# ==============================================================================
+# CRACKER — Example Configuration File
+# Copy this file to wingman/config.yaml and add your real API keys.
+# wingman/config.yaml is gitignored so your secrets are never committed.
+# ==============================================================================
+
+# API Keys
+api_keys:
+  deepgram: "YOUR_DEEPGRAM_API_KEY"       # Deepgram STT (Streaming Speech-to-Text)
+  gemini: "YOUR_GEMINI_API_KEY"           # Google Gemini AI
+
+# AI Model Settings
+ai:
+  model: "gemini-2.5-flash"               # Primary model for fast real-time answers
+  fallback_model: "gemini-2.5-pro"        # Deeper reasoning / coding model
+  temperature: 0.4
+  max_tokens: 2048
+  system_prompt: |
+    You are an expert interview coach assisting a candidate in a live technical interview.
+    Keep answers concise, direct, and structured so the candidate can speak them naturally.
+    For coding questions, provide the approach first (intuition, time/space complexity), then clean code.
+
+# Deepgram Real-time Speech-to-Text Settings
+deepgram:
+  model: "nova-2"
+  language: "en"
+  smart_format: true
+  punctuate: true
+  diarize: true
+  interim_results: true
+  endpointing: 300
+  utterance_end_ms: 1000
+
+# Server Settings
+server:
+  host: "0.0.0.0"
+  port: 8420
+  cors_origins: ["*"]
+
+# Admin Authentication Settings
+admin:
+  password: "CHANGE_ME"
+
+# Network Auto-Discovery (mDNS / Zeroconf)
+discovery:
+  enabled: true
+  service_name: "CRACKER-Hub"
+  service_type: "_cracker._tcp.local."
+
+# Database Settings
+database:
+  engine: "duckdb"
+  path: "./data/cracker.duckdb"
+
+# Stealth Overlay Settings (macOS / Linux)
+overlay:
+  opacity: 0.30
+  font_size: 16
+  text_color: "#10B981"
+  background_color: "#0F172A"
+  hotkey: "cmd+shift+space"
+  process_name: "SystemUIHelper"
