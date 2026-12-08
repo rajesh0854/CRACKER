@@ -77,7 +77,7 @@ class ManualVerdictRequest(BaseModel):
 
 @router.get("/health")
 def health_check():
-    return {"status": "ok", "app": "CRACKER", "version": "1.0.0"}
+    return {"status": "ok", "service": "synchub", "version": "1.0.0"}
 
 @router.get("/network-info")
 def get_network_info(request: Request):

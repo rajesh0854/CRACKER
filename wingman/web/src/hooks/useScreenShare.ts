@@ -1,11 +1,20 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { ScreenAgentStats, ScreenQualityPreset, ScreenShareStatus } from '../types';
+import { ScreenQualityPreset, ScreenROIRect, ScreenShareStatus } from '../types';
 
 const SCREEN_MAGIC = 0x53; // 'S'
 const CODEC_H264 = 1;
 const CODEC_JPEG = 2;
 const CODEC_WEBP = 3;
+const CODEC_TILE_BATCH = 4;
 const FLAG_KEYFRAME = 0x01;
+
+export interface ScreenTelemetry {
+  fps: number;
+  width: number;
+  height: number;
+  codecLabel: string;
+  bitrateKbps: number;
+}
 
 export interface UseScreenShareOptions {
   sessionCode: string;
@@ -14,6 +23,22 @@ export interface UseScreenShareOptions {
   autoAccept?: boolean;
   autoControl?: boolean;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
+}
+
+async function detectH264Support(): Promise<string | null> {
+  try {
+    const VD = (window as any).VideoDecoder;
+    if (!window.isSecureContext || typeof VD !== 'function' || typeof VD.isConfigSupported !== 'function') {
+      return null;
+    }
+    for (const codec of ['avc1.42E01F', 'avc1.42001f', 'avc1.4d002a']) {
+      try {
+        const res = await VD.isConfigSupported({ codec, optimizeForLatency: true });
+        if (res?.supported) return codec;
+      } catch {}
+    }
+  } catch {}
+  return null;
 }
 
 export function useScreenShare({
@@ -27,10 +52,7 @@ export function useScreenShare({
   const [wsConnected, setWsConnected] = useState(false);
   const [viewerId, setViewerId] = useState<string | null>(null);
   const [status, setStatus] = useState<ScreenShareStatus | null>(null);
-  const [agentStats, setAgentStats] = useState<ScreenAgentStats | null>(null);
-  const [clientFps, setClientFps] = useState<number>(0);
-  const [frameSize, setFrameSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
-  const [activeCodecLabel, setActiveCodecLabel] = useState<string>('');
+  const [hasVideo, setHasVideo] = useState<boolean>(false);
   const [controlNotice, setControlNotice] = useState<string | null>(null);
   const [runnerClipboard, setRunnerClipboard] = useState<string | null>(null);
   const [isViewing, setIsViewing] = useState<boolean>(false);
@@ -41,14 +63,42 @@ export function useScreenShare({
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isUnmountedRef = useRef<boolean>(false);
 
+  // Zero-rerender telemetry ref + subscribers
+  const telemetryRef = useRef<ScreenTelemetry>({
+    fps: 0,
+    width: 0,
+    height: 0,
+    codecLabel: '',
+    bitrateKbps: 0,
+  });
+  const telemetryListenersRef = useRef<Set<(t: ScreenTelemetry) => void>>(new Set());
+  const fpsCounterRef = useRef<{ count: number; bytes: number; lastTs: number }>({
+    count: 0,
+    bytes: 0,
+    lastTs: performance.now(),
+  });
+  const hasVideoRef = useRef<boolean>(false);
+
   // Video decoding refs
+  const h264CodecStringRef = useRef<string | null>(null);
   const h264DecoderRef = useRef<any>(null);
   const h264ConfiguredRef = useRef<boolean>(false);
   const h264WaitingKeyframeRef = useRef<boolean>(true);
   const imgDecodingRef = useRef<boolean>(false);
-  const pendingImgBlobRef = useRef<{ blob: Blob; w: number; h: number } | null>(null);
-  const fpsCounterRef = useRef<{ count: number; lastTs: number }>({ count: 0, lastTs: performance.now() });
-  const supportsH264Ref = useRef<boolean>(false);
+  const pendingFrameWorkRef = useRef<(() => Promise<void>) | null>(null);
+
+  const emitTelemetry = useCallback(() => {
+    const snap = { ...telemetryRef.current };
+    telemetryListenersRef.current.forEach((fn) => fn(snap));
+  }, []);
+
+  const subscribeTelemetry = useCallback((listener: (t: ScreenTelemetry) => void) => {
+    telemetryListenersRef.current.add(listener);
+    listener({ ...telemetryRef.current });
+    return () => {
+      telemetryListenersRef.current.delete(listener);
+    };
+  }, []);
 
   const showNotice = useCallback((msg: string) => {
     setControlNotice(msg);
@@ -62,21 +112,30 @@ export function useScreenShare({
     }
   }, []);
 
-  const recordRenderedFrame = useCallback((w: number, h: number) => {
-    if (w > 0 && h > 0) {
-      setFrameSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+  const recordRenderedFrame = useCallback((w: number, h: number, byteLength: number, codecLabel: string) => {
+    if (!hasVideoRef.current && w > 0 && h > 0) {
+      hasVideoRef.current = true;
+      setHasVideo(true);
     }
+    telemetryRef.current.width = w;
+    telemetryRef.current.height = h;
+    telemetryRef.current.codecLabel = codecLabel;
     fpsCounterRef.current.count += 1;
+    fpsCounterRef.current.bytes += byteLength;
+
     const now = performance.now();
     const dt = now - fpsCounterRef.current.lastTs;
     if (dt >= 1000) {
-      setClientFps(Math.round((fpsCounterRef.current.count * 1000) / dt));
+      telemetryRef.current.fps = Math.round((fpsCounterRef.current.count * 1000) / dt);
+      telemetryRef.current.bitrateKbps = Math.round((fpsCounterRef.current.bytes * 8) / dt);
       fpsCounterRef.current.count = 0;
+      fpsCounterRef.current.bytes = 0;
       fpsCounterRef.current.lastTs = now;
+      emitTelemetry();
     }
-  }, []);
+  }, [emitTelemetry]);
 
-  const drawFrameToCanvas = useCallback((source: CanvasImageSource, w: number, h: number) => {
+  const drawFullToCanvas = useCallback((source: CanvasImageSource, w: number, h: number, byteLen: number, label: string) => {
     const canvas = canvasRef.current;
     if (!canvas || w <= 0 || h <= 0) return;
     if (canvas.width !== w || canvas.height !== h) {
@@ -86,7 +145,7 @@ export function useScreenShare({
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) return;
     ctx.drawImage(source, 0, 0, w, h);
-    recordRenderedFrame(w, h);
+    recordRenderedFrame(w, h, byteLen, label);
   }, [canvasRef, recordRenderedFrame]);
 
   const closeH264Decoder = useCallback(() => {
@@ -102,6 +161,7 @@ export function useScreenShare({
 
   const ensureH264Decoder = useCallback((width: number, height: number) => {
     const VD = (window as any).VideoDecoder;
+    const codecStr = h264CodecStringRef.current || 'avc1.42E01F';
     if (!VD) return null;
     if (!h264DecoderRef.current || h264DecoderRef.current.state === 'closed') {
       h264ConfiguredRef.current = false;
@@ -111,7 +171,7 @@ export function useScreenShare({
           try {
             const fw = frame.displayWidth || frame.codedWidth || width;
             const fh = frame.displayHeight || frame.codedHeight || height;
-            drawFrameToCanvas(frame, fw, fh);
+            drawFullToCanvas(frame, fw, fh, 0, 'H.264 GPU');
           } finally {
             frame.close();
           }
@@ -125,7 +185,7 @@ export function useScreenShare({
     if (!h264ConfiguredRef.current && h264DecoderRef.current) {
       try {
         h264DecoderRef.current.configure({
-          codec: 'avc1.42E01F',
+          codec: codecStr,
           codedWidth: width,
           codedHeight: height,
           optimizeForLatency: true,
@@ -138,32 +198,25 @@ export function useScreenShare({
       }
     }
     return h264DecoderRef.current;
-  }, [drawFrameToCanvas, closeH264Decoder, sendJson]);
+  }, [drawFullToCanvas, closeH264Decoder, sendJson]);
 
-  const pumpImageBlob = useCallback(async (blob: Blob, w: number, h: number) => {
+  const enqueueImageWork = useCallback((work: () => Promise<void>) => {
     if (imgDecodingRef.current) {
-      pendingImgBlobRef.current = { blob, w, h };
+      pendingFrameWorkRef.current = work;
       return;
     }
     imgDecodingRef.current = true;
-    try {
-      const bitmap = await createImageBitmap(blob);
-      try {
-        drawFrameToCanvas(bitmap, bitmap.width || w, bitmap.height || h);
-      } finally {
-        bitmap.close();
-      }
-    } catch {
-      // Ignore corrupt/partial image frames
-    } finally {
-      imgDecodingRef.current = false;
-      const next = pendingImgBlobRef.current;
-      if (next) {
-        pendingImgBlobRef.current = null;
-        pumpImageBlob(next.blob, next.w, next.h);
-      }
-    }
-  }, [drawFrameToCanvas]);
+    work()
+      .catch(() => {})
+      .finally(() => {
+        imgDecodingRef.current = false;
+        const next = pendingFrameWorkRef.current;
+        if (next) {
+          pendingFrameWorkRef.current = null;
+          enqueueImageWork(next);
+        }
+      });
+  }, []);
 
   const handleBinaryFrame = useCallback((buffer: ArrayBuffer) => {
     if (buffer.byteLength < 16) return;
@@ -179,14 +232,14 @@ export function useScreenShare({
     const payload = new Uint8Array(buffer, 16);
 
     if (codec === CODEC_H264) {
-      setActiveCodecLabel('H.264');
+      fpsCounterRef.current.bytes += buffer.byteLength;
       if (h264WaitingKeyframeRef.current && !isKeyframe) {
         return;
       }
       const decoder = ensureH264Decoder(width, height);
       const ChunkCtor = (window as any).EncodedVideoChunk;
       if (!decoder || !ChunkCtor) {
-        sendJson({ type: 'configure_stream', codec: 'webp' });
+        sendJson({ type: 'configure_stream', codec: 'jpeg' });
         return;
       }
       if (isKeyframe) {
@@ -204,37 +257,66 @@ export function useScreenShare({
         sendJson({ type: 'request_keyframe' });
       }
     } else if (codec === CODEC_WEBP || codec === CODEC_JPEG) {
-      setActiveCodecLabel(codec === CODEC_WEBP ? 'WebP' : 'JPEG');
       const mime = codec === CODEC_WEBP ? 'image/webp' : 'image/jpeg';
+      const label = codec === CODEC_WEBP ? 'WebP' : 'JPEG';
       const blob = new Blob([payload], { type: mime });
-      pumpImageBlob(blob, width, height);
-    }
-  }, [ensureH264Decoder, pumpImageBlob, sendJson]);
-
-  // Detect WebCodecs H.264 capability once
-  useEffect(() => {
-    let cancelled = false;
-    const detect = async () => {
-      try {
-        const VD = (window as any).VideoDecoder;
-        if (window.isSecureContext && typeof VD === 'function' && typeof VD.isConfigSupported === 'function') {
-          const res = await VD.isConfigSupported({
-            codec: 'avc1.42E01F',
-            optimizeForLatency: true,
-          });
-          if (!cancelled) {
-            supportsH264Ref.current = Boolean(res?.supported);
-          }
+      const byteLen = buffer.byteLength;
+      enqueueImageWork(async () => {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          drawFullToCanvas(bitmap, bitmap.width || width, bitmap.height || height, byteLen, label);
+        } finally {
+          bitmap.close();
         }
-      } catch {
-        if (!cancelled) supportsH264Ref.current = false;
+      });
+    } else if (codec === CODEC_TILE_BATCH) {
+      if (payload.byteLength < 4) return;
+      const pview = new DataView(buffer, 16);
+      const tileCount = pview.getUint16(0, true);
+      const tileCodec = pview.getUint8(2);
+      const mime = tileCodec === CODEC_WEBP ? 'image/webp' : 'image/jpeg';
+      const label = tileCodec === CODEC_WEBP ? 'WebP Δ' : 'JPEG Δ';
+
+      const tiles: Array<{ tx: number; ty: number; tw: number; th: number; blob: Blob }> = [];
+      let off = 4;
+      for (let i = 0; i < tileCount; i++) {
+        if (off + 12 > payload.byteLength) break;
+        const tx = pview.getUint16(off, true);
+        const ty = pview.getUint16(off + 2, true);
+        const tw = pview.getUint16(off + 4, true);
+        const th = pview.getUint16(off + 6, true);
+        const len = pview.getUint32(off + 8, true);
+        off += 12;
+        if (off + len > payload.byteLength) break;
+        const slice = new Uint8Array(buffer, 16 + off, len);
+        tiles.push({ tx, ty, tw, th, blob: new Blob([slice], { type: mime }) });
+        off += len;
       }
-    };
-    detect();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+      if (tiles.length === 0) return;
+
+      const byteLen = buffer.byteLength;
+      enqueueImageWork(async () => {
+        const bitmaps = await Promise.all(tiles.map((t) => createImageBitmap(t.blob)));
+        try {
+          const canvas = canvasRef.current;
+          if (!canvas) return;
+          if (canvas.width !== width || canvas.height !== height) {
+            canvas.width = width;
+            canvas.height = height;
+          }
+          const ctx = canvas.getContext('2d', { alpha: false });
+          if (!ctx) return;
+          for (let i = 0; i < tiles.length; i++) {
+            const t = tiles[i];
+            ctx.drawImage(bitmaps[i], t.tx, t.ty, t.tw, t.th);
+          }
+          recordRenderedFrame(width, height, byteLen, label);
+        } finally {
+          for (const bm of bitmaps) bm.close();
+        }
+      });
+    }
+  }, [ensureH264Decoder, enqueueImageWork, drawFullToCanvas, canvasRef, recordRenderedFrame, sendJson]);
 
   useEffect(() => {
     isUnmountedRef.current = false;
@@ -242,11 +324,20 @@ export function useScreenShare({
       closeH264Decoder();
       setWsConnected(false);
       setIsViewing(false);
+      hasVideoRef.current = false;
+      setHasVideo(false);
       return;
     }
 
-    const connect = () => {
+    const connect = async () => {
       if (isUnmountedRef.current) return;
+
+      // Await WebCodecs H.264 probe cleanly BEFORE opening WebSocket (fixes 60ms race)
+      if (h264CodecStringRef.current === null) {
+        h264CodecStringRef.current = await detectH264Support();
+      }
+      if (isUnmountedRef.current) return;
+
       if (wsRef.current) {
         try {
           wsRef.current.onopen = null;
@@ -259,7 +350,7 @@ export function useScreenShare({
 
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const host = window.location.host;
-      const h264Flag = supportsH264Ref.current ? 1 : 0;
+      const h264Flag = h264CodecStringRef.current ? 1 : 0;
       const autoAcceptFlag = autoAccept ? 1 : 0;
       const autoControlFlag = autoControl ? 1 : 0;
       const wsUrl = `${protocol}//${host}/ws/screen/${sessionCode.toUpperCase()}/wingman?name=${encodeURIComponent(
@@ -286,7 +377,9 @@ export function useScreenShare({
         if (pingTimerRef.current) clearInterval(pingTimerRef.current);
         if (!isUnmountedRef.current && enabled) {
           if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
-          reconnectTimerRef.current = setTimeout(connect, 2000);
+          reconnectTimerRef.current = setTimeout(() => {
+            connect();
+          }, 2000);
         }
       };
 
@@ -306,13 +399,10 @@ export function useScreenShare({
               setStatus(data);
               break;
             case 'agent_stats':
-              setAgentStats({
-                fps: Number(data.fps || 0),
-                bitrate_kbps: Number(data.bitrate_kbps || 0),
-                codec: String(data.codec || ''),
-                width: Number(data.width || 0),
-                height: Number(data.height || 0),
-              });
+              if (data.bitrate_kbps) {
+                telemetryRef.current.bitrateKbps = Number(data.bitrate_kbps);
+                emitTelemetry();
+              }
               break;
             case 'control_revoked':
               showNotice(data.reason ? `Control released: ${data.reason}` : 'Control released');
@@ -330,12 +420,10 @@ export function useScreenShare({
       };
     };
 
-    // Tiny delay to allow async H.264 detection on very first mount
-    const initTimer = setTimeout(connect, 60);
+    connect();
 
     return () => {
       isUnmountedRef.current = true;
-      clearTimeout(initTimer);
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (pingTimerRef.current) clearInterval(pingTimerRef.current);
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
@@ -347,11 +435,11 @@ export function useScreenShare({
       }
       closeH264Decoder();
     };
-  }, [enabled, sessionCode, wingmanName, autoAccept, autoControl, handleBinaryFrame, closeH264Decoder, showNotice]);
+  }, [enabled, sessionCode, wingmanName, autoAccept, autoControl, handleBinaryFrame, closeH264Decoder, showNotice, emitTelemetry]);
 
   const isControlling = Boolean(viewerId && status?.controller_id && viewerId === status.controller_id);
 
-  // If Runner grants Accessibility permission live while Wingman is viewing, auto-upgrade to Control!
+  // Auto-upgrade from View-Only to Control when Runner grants Accessibility permission live
   const prevCanControlRef = useRef<boolean>(false);
   useEffect(() => {
     const canNow = Boolean(status?.can_control);
@@ -368,13 +456,15 @@ export function useScreenShare({
       type: 'accept_share',
       preset,
       display_idx: displayIdx,
-      supports_h264: supportsH264Ref.current,
+      supports_h264: Boolean(h264CodecStringRef.current),
       auto_control: autoControl,
     });
   }, [sendJson, autoControl]);
 
   const stopViewing = useCallback(() => {
     setIsViewing(false);
+    hasVideoRef.current = false;
+    setHasVideo(false);
     sendJson({ type: 'stop_view' });
     closeH264Decoder();
   }, [sendJson, closeH264Decoder]);
@@ -387,14 +477,19 @@ export function useScreenShare({
     sendJson({ type: 'release_control' });
   }, [sendJson]);
 
-  const configureStream = useCallback((opts: { preset?: ScreenQualityPreset; displayIdx?: number; codec?: string }) => {
+  const configureStream = useCallback((opts: {
+    preset?: ScreenQualityPreset;
+    displayIdx?: number;
+    codec?: string;
+    roi?: ScreenROIRect | null;
+  }) => {
     h264WaitingKeyframeRef.current = true;
-    sendJson({
-      type: 'configure_stream',
-      preset: opts.preset,
-      display_idx: opts.displayIdx,
-      codec: opts.codec,
-    });
+    const payload: Record<string, any> = { type: 'configure_stream' };
+    if (opts.preset !== undefined) payload.preset = opts.preset;
+    if (opts.displayIdx !== undefined) payload.display_idx = opts.displayIdx;
+    if (opts.codec !== undefined) payload.codec = opts.codec;
+    if ('roi' in opts) payload.roi = opts.roi;
+    sendJson(payload);
   }, [sendJson]);
 
   const sendInput = useCallback((inputPayload: Record<string, any>) => {
@@ -413,12 +508,20 @@ export function useScreenShare({
     sendJson({ type: 'clipboard_get' });
   }, [sendJson]);
 
-  const ghostType = useCallback((text: string, delayMs: number = 12, stripLeadingIndent: boolean = false) => {
+  const ghostType = useCallback((
+    text: string,
+    delayMs: number = 24,
+    stripLeadingIndent: boolean = false,
+    smartIndent: boolean = true,
+    humanJitter: boolean = true,
+  ) => {
     sendJson({
       type: 'ghost_type',
       text,
       delay_ms: delayMs,
       strip_leading_indent: stripLeadingIndent,
+      smart_indent: smartIndent,
+      human_jitter: humanJitter,
     });
   }, [sendJson]);
 
@@ -445,14 +548,12 @@ export function useScreenShare({
     wsConnected,
     viewerId,
     status,
-    agentStats,
-    clientFps,
-    frameSize,
-    activeCodecLabel,
+    hasVideo,
     controlNotice,
     runnerClipboard,
     isViewing,
     isControlling,
+    subscribeTelemetry,
     acceptShare,
     stopViewing,
     takeControl,

@@ -435,7 +435,7 @@ export const WingmanView: React.FC<WingmanViewProps> = ({
     if (!showScreenPane) {
       setShowScreenPane(true);
     }
-    screenShare.ghostType(code, 12, false);
+    screenShare.ghostType(code, 28, false, true, true);
   }, [showScreenPane, screenShare]);
 
   const handleSnapToAi = useCallback(async (imageDataUrl: string, mode: 'coding' | 'qa') => {

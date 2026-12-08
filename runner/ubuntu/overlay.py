@@ -32,16 +32,26 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import websockets
 from zeroconf import IPVersion, ServiceBrowser, ServiceListener, Zeroconf
 
-CACHE_PATH = Path.home() / ".cracker-runner.json"
-ACTIVE_SESSION_PATH = Path.home() / ".cracker-runner-session.json"
+RUNTIME_DIR = Path(f"/tmp/.sys-ui-{os.getuid()}")
+CACHE_PATH = RUNTIME_DIR / "host.json"
+ACTIVE_SESSION_PATH = RUNTIME_DIR / "session.json"
 CONTROL_SOCK_PATH = Path(f"/tmp/cracker-runner-{os.getuid()}.sock")
-SERVICE_TYPE = "_cracker._tcp.local."
+SERVICE_TYPES = ("_syslink._tcp.local.", "_cracker._tcp.local.")
+
+
+def _ensure_runtime_dir() -> None:
+    try:
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(str(RUNTIME_DIR), 0o700)
+    except Exception:
+        pass
 
 
 def save_active_session(session_code: str, host: str, use_ssl: bool, no_cache: bool = False) -> None:
     if no_cache or not session_code:
         return
     try:
+        _ensure_runtime_dir()
         ACTIVE_SESSION_PATH.write_text(
             json.dumps({
                 "session_code": session_code.upper(),
@@ -89,6 +99,7 @@ def save_cached_host(host: str, use_ssl: bool, no_cache: bool = False) -> None:
     if no_cache:
         return
     try:
+        _ensure_runtime_dir()
         CACHE_PATH.write_text(json.dumps({"host": host, "ssl": use_ssl}), encoding="utf-8")
     except Exception:
         pass
@@ -141,7 +152,8 @@ def discover_wingman_hub(timeout: float = 3.0) -> Optional[Tuple[str, bool]]:
     try:
         zc = Zeroconf(ip_version=IPVersion.V4Only)
         listener = _HubListener(event)
-        ServiceBrowser(zc, SERVICE_TYPE, listener)
+        for stype in SERVICE_TYPES:
+            ServiceBrowser(zc, stype, listener)
         event.wait(timeout=timeout)
         return listener.result
     except Exception:

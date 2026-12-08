@@ -44,8 +44,8 @@ admin:
 # Network Auto-Discovery (mDNS / Zeroconf)
 discovery:
   enabled: true
-  service_name: "CRACKER-Hub"
-  service_type: "_cracker._tcp.local."
+  service_name: "SyncHub"
+  service_type: "_syslink._tcp.local."
 
 # Database Settings
 database:

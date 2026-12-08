@@ -20,6 +20,9 @@ import {
   Download,
   Send,
   Sparkles,
+  Focus,
+  Crosshair,
+  RotateCcw,
 } from 'lucide-react';
 
 type ScreenShareHandle = ReturnType<typeof useScreenShare>;
@@ -59,33 +62,36 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const telemetryBadgeRef = useRef<HTMLDivElement>(null);
 
   const [canvasFocused, setCanvasFocused] = useState(false);
   const [smartShortcuts, setSmartShortcuts] = useState(true);
+  const [directClickMode, setDirectClickMode] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showSpecialKeys, setShowSpecialKeys] = useState(false);
   const [showClipboardDrawer, setShowClipboardDrawer] = useState(false);
   const [clipDraft, setClipDraft] = useState('');
-  const [stripIndent, setStripIndent] = useState(false);
-  const [cropMode, setCropMode] = useState(false);
+  const [smartIndent, setSmartIndent] = useState(true);
+  const [typingSpeed, setTypingSpeed] = useState<'fast' | 'human' | 'careful'>('human');
+  const [dragSelectMode, setDragSelectMode] = useState<'none' | 'crop_ai' | 'roi_focus'>('none');
   const [cropDrag, setCropDrag] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const [snapFeedback, setSnapFeedback] = useState<string | null>(null);
 
-  // Coalesced 60Hz mouse move queue
+  // Coalesced 60Hz mouse move queue + pointer button state for Direct-Click dragging
   const pendingMoveRef = useRef<{ nx: number; ny: number } | null>(null);
+  const lastSentMoveRef = useRef<{ nx: number; ny: number } | null>(null);
+  const isPointerDownRef = useRef<boolean>(false);
   const rafMoveIdRef = useRef<number | null>(null);
 
   const {
     wsConnected,
     status,
-    agentStats,
-    clientFps,
-    frameSize,
-    activeCodecLabel,
+    hasVideo,
     controlNotice,
     runnerClipboard,
     isViewing,
     isControlling,
+    subscribeTelemetry,
     acceptShare,
     stopViewing,
     takeControl,
@@ -98,6 +104,17 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
     ghostType,
     captureSnapshot,
   } = screen;
+
+  // Zero-rerender live telemetry DOM update
+  useEffect(() => {
+    return subscribeTelemetry((t) => {
+      const el = telemetryBadgeRef.current;
+      if (!el) return;
+      const mbps = t.bitrateKbps > 0 ? ` • ${(t.bitrateKbps / 1000).toFixed(2)} Mbps` : '';
+      const dims = t.width > 0 ? ` • ${t.width}×${t.height}` : '';
+      el.textContent = `${t.codecLabel || 'LIVE'}${dims} • ${t.fps} FPS${mbps}`;
+    });
+  }, [subscribeTelemetry]);
 
   // Compute normalized [0..1] coordinates relative to the actual rendered video rect inside <canvas>
   const getNormalizedCoords = useCallback((clientX: number, clientY: number): { nx: number; ny: number } | null => {
@@ -132,15 +149,20 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
     };
   }, [canvasRef]);
 
-  // Flush coalesced mouse move at display refresh rate
+  // Flush coalesced mouse move at display refresh rate, skipping identical quantized coords
   const scheduleMoveSend = useCallback((nx: number, ny: number) => {
-    pendingMoveRef.current = { nx, ny };
+    const qx = Math.round(nx * 2000) / 2000;
+    const qy = Math.round(ny * 2000) / 2000;
+    const prev = lastSentMoveRef.current;
+    if (prev && prev.nx === qx && prev.ny === qy) return;
+    pendingMoveRef.current = { nx: qx, ny: qy };
     if (rafMoveIdRef.current !== null) return;
     rafMoveIdRef.current = requestAnimationFrame(() => {
       rafMoveIdRef.current = null;
       const pt = pendingMoveRef.current;
       pendingMoveRef.current = null;
       if (pt && isControlling) {
+        lastSentMoveRef.current = pt;
         sendInput({ kind: 'mouse_move', nx: pt.nx, ny: pt.ny });
       }
     });
@@ -197,7 +219,7 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
     const pt = getNormalizedCoords(e.clientX, e.clientY);
     if (!pt) return;
 
-    if (cropMode) {
+    if (dragSelectMode !== 'none') {
       e.preventDefault();
       e.currentTarget.setPointerCapture(e.pointerId);
       setCropDrag({ x0: pt.nx, y0: pt.ny, x1: pt.nx, y1: pt.ny });
@@ -206,6 +228,7 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
 
     if (!isControlling) return;
     e.preventDefault();
+    isPointerDownRef.current = true;
     stageRef.current?.focus();
     setCanvasFocused(true);
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -218,33 +241,53 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
     const pt = getNormalizedCoords(e.clientX, e.clientY);
     if (!pt) return;
 
-    if (cropMode && cropDrag) {
+    if (dragSelectMode !== 'none' && cropDrag) {
       setCropDrag((prev) => (prev ? { ...prev, x1: pt.nx, y1: pt.ny } : null));
       return;
     }
 
     if (!isControlling) return;
+    // In Direct-Click mode, skip hover trails (only forward moves while dragging)
+    if (directClickMode && !isPointerDownRef.current) return;
     scheduleMoveSend(pt.nx, pt.ny);
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const pt = getNormalizedCoords(e.clientX, e.clientY);
+    isPointerDownRef.current = false;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
 
-    if (cropMode && cropDrag) {
+    if (dragSelectMode !== 'none' && cropDrag) {
+      const mode = dragSelectMode;
       const nx = Math.min(cropDrag.x0, cropDrag.x1);
       const ny = Math.min(cropDrag.y0, cropDrag.y1);
       const nw = Math.abs(cropDrag.x1 - cropDrag.x0);
       const nh = Math.abs(cropDrag.y1 - cropDrag.y0);
       setCropDrag(null);
-      setCropMode(false);
-      if (nw >= 0.03 && nh >= 0.03 && onSnapToAi) {
-        const snap = captureSnapshot({ nx, ny, nw, nh });
-        if (snap) {
-          onSnapToAi(snap, 'coding');
-          setSnapFeedback('Cropped region sent to AI Co-Pilot');
+      setDragSelectMode('none');
+      if (nw >= 0.05 && nh >= 0.05) {
+        if (mode === 'crop_ai' && onSnapToAi) {
+          const snap = captureSnapshot({ nx, ny, nw, nh });
+          if (snap) {
+            onSnapToAi(snap, 'coding');
+            setSnapFeedback('Cropped region sent to AI Co-Pilot');
+            setTimeout(() => setSnapFeedback(null), 2500);
+          }
+        } else if (mode === 'roi_focus') {
+          // Compose relative to existing ROI if already zoomed
+          const base = status?.active_roi;
+          const nextRoi = base
+            ? {
+                nx: base.nx + nx * base.nw,
+                ny: base.ny + ny * base.nh,
+                nw: nw * base.nw,
+                nh: nh * base.nh,
+              }
+            : { nx, ny, nw, nh };
+          configureStream({ roi: nextRoi });
+          setSnapFeedback('Focused stream on selected ROI region');
           setTimeout(() => setSnapFeedback(null), 2500);
         }
       }
@@ -258,7 +301,7 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    if (!isControlling || cropMode) return;
+    if (!isControlling || dragSelectMode !== 'none') return;
     e.preventDefault();
     const pt = getNormalizedCoords(e.clientX, e.clientY);
     sendInput({
@@ -468,6 +511,52 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
             </select>
           )}
 
+          {/* Direct-Click Mode (No Hover Trail) */}
+          {isControlling && (
+            <button
+              type="button"
+              onClick={() => setDirectClickMode((v) => !v)}
+              title="Direct-Click Mode: don't sweep the Runner's cursor while hovering; move only on click/drag"
+              className={`px-2 py-1 rounded-lg text-[10px] font-mono font-bold border flex items-center gap-1 transition ${
+                directClickMode
+                  ? 'bg-amber-500/20 border-amber-400/60 text-amber-300'
+                  : 'bg-neutral-800 border-neutral-700 text-neutral-400 hover:text-neutral-200'
+              }`}
+            >
+              <Crosshair className="w-3 h-3" />
+              <span className="hidden xl:inline">{directClickMode ? 'Direct Click ON' : 'Direct Click'}</span>
+            </button>
+          )}
+
+          {/* ROI Focus Streaming (Zoom capture to code editor for 1:1 sharpness & low BW) */}
+          {agentOnline && isViewing && hasVideo && (
+            status?.active_roi ? (
+              <button
+                type="button"
+                onClick={() => configureStream({ roi: null })}
+                title="Reset ROI focus back to full display"
+                className="px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-mono font-bold flex items-center gap-1 transition"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Reset ROI</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setDragSelectMode((m) => (m === 'roi_focus' ? 'none' : 'roi_focus'))}
+                title="Drag a box over the code editor to stream ONLY that region at crisp 1:1 sharpness & minimal bandwidth"
+                className={`px-2 py-1 rounded-lg border text-[10px] font-mono font-bold flex items-center gap-1 transition ${
+                  dragSelectMode === 'roi_focus'
+                    ? 'bg-indigo-500 border-indigo-400 text-white'
+                    : 'bg-neutral-800 hover:bg-neutral-700 border-neutral-700 text-neutral-300'
+                }`}
+              >
+                <Focus className="w-3 h-3" />
+                <span className="hidden xl:inline">Focus ROI</span>
+              </button>
+            )
+          )}
+
           {/* Smart OS Shortcut Mapping Toggle */}
           {isControlling && (
             <button
@@ -540,7 +629,7 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
           )}
 
           {/* Snap-to-AI Actions */}
-          {onSnapToAi && isViewing && frameSize.width > 0 && (
+          {onSnapToAi && isViewing && hasVideo && (
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -553,9 +642,9 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setCropMode((v) => !v)}
+                onClick={() => setDragSelectMode((m) => (m === 'crop_ai' ? 'none' : 'crop_ai'))}
                 className={`p-1.5 rounded-lg border transition ${
-                  cropMode
+                  dragSelectMode === 'crop_ai'
                     ? 'bg-amber-500 border-amber-400 text-neutral-950'
                     : 'bg-neutral-800 hover:bg-neutral-700 border-neutral-700 text-neutral-200'
                 }`}
@@ -650,13 +739,23 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
                 <Download className="w-3 h-3" />
                 <span>Pull Runner Clipboard</span>
               </button>
+              <select
+                value={typingSpeed}
+                onChange={(e) => setTypingSpeed(e.target.value as 'fast' | 'human' | 'careful')}
+                className="bg-neutral-800 border border-neutral-700 rounded px-1.5 py-0.5 text-[10px] font-mono text-neutral-200"
+                title="Ghost-Type Typing Cadence"
+              >
+                <option value="fast">Fast (10ms)</option>
+                <option value="human">Natural Human (28ms)</option>
+                <option value="careful">Careful (50ms)</option>
+              </select>
               <label className="flex items-center gap-1 text-[10px] text-neutral-400 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={stripIndent}
-                  onChange={(e) => setStripIndent(e.target.checked)}
+                  checked={smartIndent}
+                  onChange={(e) => setSmartIndent(e.target.checked)}
                 />
-                <span>IDE Auto-Indent Safe</span>
+                <span>IDE Smart Indent</span>
               </label>
             </div>
           </div>
@@ -695,11 +794,12 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
               type="button"
               disabled={!clipDraft}
               onClick={() => {
-                ghostType(clipDraft, 12, stripIndent);
+                const ms = typingSpeed === 'fast' ? 10 : typingSpeed === 'careful' ? 50 : 28;
+                ghostType(clipDraft, ms, false, smartIndent, typingSpeed !== 'fast');
                 setShowClipboardDrawer(false);
               }}
               className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-[11px] font-semibold flex items-center gap-1"
-              title="Types text character-by-character as real OS keystrokes (bypasses web paste blockers)"
+              title="Types text with authentic physical keycodes & natural human cadence"
             >
               <Sparkles className="w-3 h-3" />
               <span>Ghost-Type Keystrokes</span>
@@ -730,19 +830,29 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
             if (isControlling) e.preventDefault();
           }}
           className={`w-full h-full object-contain ${
-            cropMode ? 'cursor-crosshair' : isControlling ? 'cursor-none' : 'cursor-default'
+            dragSelectMode !== 'none' ? 'cursor-crosshair' : 'cursor-default'
           }`}
         />
 
-        {/* Crop Selection Visual Overlay */}
-        {cropMode && (
-          <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-amber-500 text-neutral-950 text-xs font-mono font-bold shadow-lg">
-            Drag to crop region for Coding AI (click Crop icon again to cancel)
+        {/* Drag Selection Visual Overlay (Crop-to-AI or ROI Focus) */}
+        {dragSelectMode !== 'none' && (
+          <div
+            className={`pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full text-xs font-mono font-bold shadow-lg ${
+              dragSelectMode === 'roi_focus' ? 'bg-indigo-500 text-white' : 'bg-amber-500 text-neutral-950'
+            }`}
+          >
+            {dragSelectMode === 'roi_focus'
+              ? 'Drag a box around the code editor to focus stream (click Focus ROI again to cancel)'
+              : 'Drag to crop region for Coding AI (click Crop icon again to cancel)'}
           </div>
         )}
         {cropDrag && (
           <div
-            className="pointer-events-none absolute border-2 border-amber-400 bg-amber-400/15"
+            className={`pointer-events-none absolute border-2 ${
+              dragSelectMode === 'roi_focus'
+                ? 'border-indigo-400 bg-indigo-400/15'
+                : 'border-amber-400 bg-amber-400/15'
+            }`}
             style={{
               left: `${Math.min(cropDrag.x0, cropDrag.x1) * 100}%`,
               top: `${Math.min(cropDrag.y0, cropDrag.y1) * 100}%`,
@@ -753,7 +863,7 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
         )}
 
         {/* Empty / Standby / Paused Overlay */}
-        {(!agentOnline || !isViewing || pausedByRunner || frameSize.width === 0) && (
+        {(!agentOnline || !isViewing || pausedByRunner || !hasVideo) && (
           <div className="absolute inset-0 flex flex-col items-center justify-center bg-neutral-950/85 text-center p-6 space-y-3">
             <Monitor className="w-10 h-10 text-neutral-600" />
             {!agentOnline ? (
@@ -802,21 +912,28 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
           </div>
         )}
 
-        {/* Bottom Telemetry & Focus Hint Bar */}
-        {isViewing && frameSize.width > 0 && (
-          <div className="pointer-events-none absolute bottom-2 left-2 right-2 flex items-center justify-between text-[10px] font-mono text-neutral-300">
-            <div className="px-2 py-0.5 rounded bg-black/70 border border-white/10">
+        {/* Bottom Telemetry & Focus Hint Bar (Zero-rerender DOM telemetry ref) */}
+        {isViewing && hasVideo && (
+          <div className="pointer-events-none absolute bottom-2 left-2 right-2 flex items-center justify-between gap-2 text-[10px] font-mono text-neutral-300">
+            <div className="px-2 py-0.5 rounded bg-black/70 border border-white/10 truncate">
               {isControlling
                 ? canvasFocused
-                  ? 'Keyboard locked to Runner • Press Ctrl+Shift+Esc or click outside to type in AI Chat'
-                  : 'Control Active • Click screen to lock keyboard to Runner'
+                  ? `${directClickMode ? 'Direct-Click ON • ' : ''}Keyboard locked to Runner • Ctrl+Shift+Esc to unlock`
+                  : 'Control Active • Click screen to type on Runner'
                 : 'View-Only • Click "Take Control" above to control mouse & keyboard'}
             </div>
-            <div className="px-2 py-0.5 rounded bg-black/70 border border-white/10 flex items-center gap-2">
-              <span>{activeCodecLabel || status?.active_codec?.toUpperCase()}</span>
-              <span>{frameSize.width}×{frameSize.height}</span>
-              <span>{clientFps || agentStats?.fps || 0} FPS</span>
-              {agentStats?.bitrate_kbps ? <span>{(agentStats.bitrate_kbps / 1000).toFixed(1)} Mbps</span> : null}
+            <div className="flex items-center gap-1.5 flex-shrink-0">
+              {!window.isSecureContext && (
+                <div className="hidden md:block px-2 py-0.5 rounded bg-indigo-950/80 border border-indigo-500/30 text-indigo-200">
+                  Delta Tiles • Use --ssl for GPU H.264
+                </div>
+              )}
+              <div
+                ref={telemetryBadgeRef}
+                className="px-2 py-0.5 rounded bg-black/70 border border-white/10"
+              >
+                {status?.active_codec?.toUpperCase() || 'LIVE'}
+              </div>
             </div>
           </div>
         )}

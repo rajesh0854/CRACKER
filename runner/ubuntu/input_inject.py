@@ -13,6 +13,7 @@ CRACKER Ubuntu Remote Input Injector
 
 import ctypes
 import os
+import random
 import shutil
 import subprocess
 import threading
@@ -458,16 +459,30 @@ class UbuntuInputInjector:
                     return True
         return False
 
-    def _map_coords(self, nx: float, ny: float, display: Dict[str, Any]) -> Tuple[int, int]:
+    def _map_coords(
+        self,
+        nx: float,
+        ny: float,
+        display: Dict[str, Any],
+        roi: Optional[Dict[str, float]] = None,
+    ) -> Tuple[int, int]:
         nx = max(0.0, min(1.0, float(nx)))
         ny = max(0.0, min(1.0, float(ny)))
+        if roi:
+            nx = float(roi.get("nx", 0.0)) + nx * float(roi.get("nw", 1.0))
+            ny = float(roi.get("ny", 0.0)) + ny * float(roi.get("nh", 1.0))
         ox = int(display.get("origin_x", 0))
         oy = int(display.get("origin_y", 0))
         w = max(1, int(display.get("logical_width") or display.get("width") or 1920))
         h = max(1, int(display.get("logical_height") or display.get("height") or 1080))
         return ox + int(round(nx * (w - 1))), oy + int(round(ny * (h - 1)))
 
-    def handle_input(self, msg: Dict[str, Any], display: Dict[str, Any]) -> None:
+    def handle_input(
+        self,
+        msg: Dict[str, Any],
+        display: Dict[str, Any],
+        roi: Optional[Dict[str, float]] = None,
+    ) -> None:
         if not self.available:
             return
 
@@ -479,9 +494,12 @@ class UbuntuInputInjector:
             nx = float(msg.get("nx", 0.0))
             ny = float(msg.get("ny", 0.0))
             if self.backend_name == "uinput" and self._uinput:
+                if roi:
+                    nx = float(roi.get("nx", 0.0)) + nx * float(roi.get("nw", 1.0))
+                    ny = float(roi.get("ny", 0.0)) + ny * float(roi.get("nh", 1.0))
                 self._uinput.move_abs_normalized(nx, ny)
             else:
-                x, y = self._map_coords(nx, ny, display)
+                x, y = self._map_coords(nx, ny, display, roi)
                 self._x11.move_mouse(x, y)
                 self._last_injected_pos = (x, y)
                 self._last_injected_ts = time.time()
@@ -495,9 +513,13 @@ class UbuntuInputInjector:
 
             if nx is not None and ny is not None:
                 if self.backend_name == "uinput" and self._uinput:
-                    self._uinput.move_abs_normalized(float(nx), float(ny))
+                    fnx, fny = float(nx), float(ny)
+                    if roi:
+                        fnx = float(roi.get("nx", 0.0)) + fnx * float(roi.get("nw", 1.0))
+                        fny = float(roi.get("ny", 0.0)) + fny * float(roi.get("nh", 1.0))
+                    self._uinput.move_abs_normalized(fnx, fny)
                 else:
-                    x, y = self._map_coords(float(nx), float(ny), display)
+                    x, y = self._map_coords(float(nx), float(ny), display, roi)
                     self._x11.move_mouse(x, y)
                     self._last_injected_pos = (x, y)
                     self._last_injected_ts = time.time()
@@ -522,7 +544,7 @@ class UbuntuInputInjector:
             nx = msg.get("nx")
             ny = msg.get("ny")
             if nx is not None and ny is not None and self.backend_name == "xtest":
-                x, y = self._map_coords(float(nx), float(ny), display)
+                x, y = self._map_coords(float(nx), float(ny), display, roi)
                 self._x11.move_mouse(x, y)
                 self._last_injected_pos = (x, y)
                 self._last_injected_ts = time.time()
@@ -700,8 +722,15 @@ class UbuntuInputInjector:
     def cancel_ghost_type(self) -> None:
         self._ghost_type_cancel.set()
 
-    def ghost_type_text(self, text: str, delay_ms: int = 12, strip_leading_indent: bool = False) -> None:
-        """Types text character-by-character into the currently focused Runner editor."""
+    def ghost_type_text(
+        self,
+        text: str,
+        delay_ms: int = 24,
+        strip_leading_indent: bool = False,
+        smart_indent: bool = True,
+        human_jitter: bool = True,
+    ) -> None:
+        """Types text with authentic physical keycodes, human cadence jitter, and IDE auto-indent safety."""
         if not self.available or not text:
             return
         self.cancel_ghost_type()
@@ -709,7 +738,16 @@ class UbuntuInputInjector:
             self._ghost_type_thread.join(timeout=0.5)
 
         self._ghost_type_cancel.clear()
-        delay_sec = max(0.002, min(0.08, delay_ms / 1000.0))
+        base_sec = max(0.005, min(0.12, delay_ms / 1000.0))
+
+        def _sleep_cadence(ch: str = "") -> None:
+            if not human_jitter:
+                time.sleep(base_sec)
+                return
+            jittered = base_sec * random.uniform(0.55, 1.48)
+            if ch in (" ", ",", ";", "{", "}", "(", ")"):
+                jittered *= 1.35
+            time.sleep(jittered)
 
         def _worker() -> None:
             shift_kc = self._x11.keysym_to_keycode(0xFFE1) if self._x11.available else 0
@@ -720,12 +758,18 @@ class UbuntuInputInjector:
             for idx, raw_line in enumerate(lines):
                 if self._ghost_type_cancel.is_set():
                     break
+                if idx > 0 and smart_indent and not strip_leading_indent:
+                    # Clear IDE auto-inserted indentation on the new line before typing exact indentation
+                    self._press_combo(["ShiftLeft", "Home"])
+                    time.sleep(0.012)
+                    self._press_combo(["Backspace"])
+                    time.sleep(0.012)
                 line = raw_line.lstrip(" \t") if (strip_leading_indent and idx > 0) else raw_line
                 for ch in line:
                     if self._ghost_type_cancel.is_set():
                         break
                     self._type_char(ch, shift_kc, tab_kc)
-                    time.sleep(delay_sec)
+                    _sleep_cadence(ch)
                 if idx < len(lines) - 1 and not self._ghost_type_cancel.is_set():
                     if self.backend_name == "uinput" and self._uinput:
                         ev = self._uinput.dom_code_to_evdev("Enter")
@@ -735,7 +779,7 @@ class UbuntuInputInjector:
                     elif enter_kc:
                         self._x11.key_event(enter_kc, True)
                         self._x11.key_event(enter_kc, False)
-                    time.sleep(delay_sec * 1.5)
+                    time.sleep(base_sec * (random.uniform(1.4, 2.3) if human_jitter else 1.5))
 
         self._ghost_type_thread = threading.Thread(target=_worker, daemon=True)
         self._ghost_type_thread.start()

@@ -129,6 +129,13 @@ export interface ScreenDisplayInfo {
   primary: boolean;
 }
 
+export interface ScreenROIRect {
+  nx: number;
+  ny: number;
+  nw: number;
+  nh: number;
+}
+
 export interface ScreenShareStatus {
   session_code: string;
   available: boolean;
@@ -144,6 +151,7 @@ export interface ScreenShareStatus {
   active_codec: string;
   active_preset: ScreenQualityPreset | string;
   active_display: number;
+  active_roi?: ScreenROIRect | null;
   viewer_count: number;
   controller_id: string | null;
   controller_name: string | null;

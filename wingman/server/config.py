@@ -33,8 +33,8 @@ class ServerConfig(BaseModel):
 
 class DiscoveryConfig(BaseModel):
     enabled: bool = True
-    service_name: str = "CRACKER-Hub"
-    service_type: str = "_cracker._tcp.local."
+    service_name: str = "SyncHub"
+    service_type: str = "_syslink._tcp.local."
 
 class DatabaseConfig(BaseModel):
     engine: str = "duckdb"

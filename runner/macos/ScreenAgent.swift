@@ -34,8 +34,17 @@ import ScreenCaptureKit
 let SCREEN_MAGIC: UInt8 = 0x53 // 'S'
 let CODEC_H264: UInt8 = 1
 let CODEC_JPEG: UInt8 = 2
+let CODEC_TILE_BATCH: UInt8 = 4
 let FLAG_KEYFRAME: UInt8 = 0x01
 let FLAG_CURSOR_INCLUDED: UInt8 = 0x02
+let TILE_SIZE: Int = 128
+
+struct ROIRect {
+    let nx: Double
+    let ny: Double
+    let nw: Double
+    let nh: Double
+}
 
 struct DisplayDescriptor {
     let id: Int
@@ -68,6 +77,7 @@ struct DisplayDescriptor {
 
 struct StreamPreset {
     let maxWidth: Int
+    let fallbackMaxWidth: Int
     let fps: Int
     let bitrateBps: Int
     let jpegQuality: CGFloat
@@ -75,11 +85,11 @@ struct StreamPreset {
     static func forName(_ name: String) -> StreamPreset {
         switch name.lowercased() {
         case "smooth":
-            return StreamPreset(maxWidth: 1280, fps: 30, bitrateBps: 2_500_000, jpegQuality: 0.72)
+            return StreamPreset(maxWidth: 1280, fallbackMaxWidth: 1280, fps: 30, bitrateBps: 2_200_000, jpegQuality: 0.70)
         case "low_bw":
-            return StreamPreset(maxWidth: 1280, fps: 12, bitrateBps: 900_000, jpegQuality: 0.58)
+            return StreamPreset(maxWidth: 1280, fallbackMaxWidth: 1152, fps: 12, bitrateBps: 850_000, jpegQuality: 0.56)
         default:
-            return StreamPreset(maxWidth: 1920, fps: 24, bitrateBps: 3_500_000, jpegQuality: 0.80)
+            return StreamPreset(maxWidth: 1920, fallbackMaxWidth: 1440, fps: 24, bitrateBps: 3_200_000, jpegQuality: 0.76)
         }
     }
 }
@@ -223,9 +233,13 @@ class MacInputInjector {
         }
     }
 
-    private func mapLogicalPoint(nx: Double, ny: Double, display: DisplayDescriptor) -> CGPoint {
-        let cx = max(0.0, min(1.0, nx))
-        let cy = max(0.0, min(1.0, ny))
+    private func mapLogicalPoint(nx: Double, ny: Double, display: DisplayDescriptor, roi: ROIRect? = nil) -> CGPoint {
+        var cx = max(0.0, min(1.0, nx))
+        var cy = max(0.0, min(1.0, ny))
+        if let r = roi {
+            cx = r.nx + cx * r.nw
+            cy = r.ny + cy * r.nh
+        }
         let x = display.originX + cx * Double(max(1, display.logicalWidth - 1))
         let y = display.originY + cy * Double(max(1, display.logicalHeight - 1))
         return CGPoint(x: x, y: y)
@@ -254,20 +268,20 @@ class MacInputInjector {
         return false
     }
 
-    func handleInput(_ msg: [String: Any], display: DisplayDescriptor) {
+    func handleInput(_ msg: [String: Any], display: DisplayDescriptor, roi: ROIRect? = nil) {
         queue.async { [weak self] in
-            self?.handleInputSync(msg, display: display)
+            self?.handleInputSync(msg, display: display, roi: roi)
         }
     }
 
-    private func handleInputSync(_ msg: [String: Any], display: DisplayDescriptor) {
+    private func handleInputSync(_ msg: [String: Any], display: DisplayDescriptor, roi: ROIRect?) {
         let kind = msg["kind"] as? String ?? ""
 
         if kind == "mouse_move" {
             if checkLocalPriority() { return }
             let nx = msg["nx"] as? Double ?? 0
             let ny = msg["ny"] as? Double ?? 0
-            let pt = mapLogicalPoint(nx: nx, ny: ny, display: display)
+            let pt = mapLogicalPoint(nx: nx, ny: ny, display: display, roi: roi)
             let evType: CGEventType
             let btn: CGMouseButton
             if pressedButtons.contains("left") {
@@ -294,7 +308,7 @@ class MacInputInjector {
             let ny = msg["ny"] as? Double ?? 0
             let button = (msg["button"] as? String ?? "left").lowercased()
             let isDown = (msg["action"] as? String ?? "down").lowercased() == "down"
-            let pt = mapLogicalPoint(nx: nx, ny: ny, display: display)
+            let pt = mapLogicalPoint(nx: nx, ny: ny, display: display, roi: roi)
 
             let cgBtn: CGMouseButton
             let evType: CGEventType
@@ -458,15 +472,58 @@ class MacInputInjector {
         return result
     }
 
-    func ghostTypeText(_ text: String, delayMs: Int, stripLeadingIndent: Bool) {
+    private static let asciiToMacKey: [Character: (CGKeyCode, Bool)] = [
+        "a": (0x00, false), "b": (0x0B, false), "c": (0x08, false), "d": (0x02, false),
+        "e": (0x0E, false), "f": (0x03, false), "g": (0x05, false), "h": (0x04, false),
+        "i": (0x22, false), "j": (0x26, false), "k": (0x28, false), "l": (0x25, false),
+        "m": (0x2E, false), "n": (0x2D, false), "o": (0x1F, false), "p": (0x23, false),
+        "q": (0x0C, false), "r": (0x0F, false), "s": (0x01, false), "t": (0x11, false),
+        "u": (0x20, false), "v": (0x09, false), "w": (0x0D, false), "x": (0x07, false),
+        "y": (0x10, false), "z": (0x06, false),
+        "A": (0x00, true), "B": (0x0B, true), "C": (0x08, true), "D": (0x02, true),
+        "E": (0x0E, true), "F": (0x03, true), "G": (0x05, true), "H": (0x04, true),
+        "I": (0x22, true), "J": (0x26, true), "K": (0x28, true), "L": (0x25, true),
+        "M": (0x2E, true), "N": (0x2D, true), "O": (0x1F, true), "P": (0x23, true),
+        "Q": (0x0C, true), "R": (0x0F, true), "S": (0x01, true), "T": (0x11, true),
+        "U": (0x20, true), "V": (0x09, true), "W": (0x0D, true), "X": (0x07, true),
+        "Y": (0x10, true), "Z": (0x06, true),
+        "0": (0x1D, false), "1": (0x12, false), "2": (0x13, false), "3": (0x14, false),
+        "4": (0x15, false), "5": (0x17, false), "6": (0x16, false), "7": (0x1A, false),
+        "8": (0x1C, false), "9": (0x19, false),
+        ")": (0x1D, true), "!": (0x12, true), "@": (0x13, true), "#": (0x14, true),
+        "$": (0x15, true), "%": (0x17, true), "^": (0x16, true), "&": (0x1A, true),
+        "*": (0x1C, true), "(": (0x19, true),
+        " ": (0x31, false), "\t": (0x30, false),
+        "-": (0x1B, false), "_": (0x1B, true),
+        "=": (0x18, false), "+": (0x18, true),
+        "[": (0x21, false), "{": (0x21, true),
+        "]": (0x1E, false), "}": (0x1E, true),
+        "\\": (0x2A, false), "|": (0x2A, true),
+        ";": (0x29, false), ":": (0x29, true),
+        "'": (0x27, false), "\"": (0x27, true),
+        "`": (0x32, false), "~": (0x32, true),
+        ",": (0x2B, false), "<": (0x2B, true),
+        ".": (0x2F, false), ">": (0x2F, true),
+        "/": (0x2C, false), "?": (0x2C, true),
+    ]
+
+    func ghostTypeText(_ text: String, delayMs: Int, stripLeadingIndent: Bool, smartIndent: Bool = true, humanJitter: Bool = true) {
         ghostTypeCancelled = false
-        let delayUs = useconds_t(max(2000, min(80000, delayMs * 1000)))
+        let baseUs = Double(max(5000, min(120_000, delayMs * 1000)))
         queue.async { [weak self] in
             guard let self = self else { return }
             let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
             let lines = normalized.components(separatedBy: "\n")
             for (idx, rawLine) in lines.enumerated() {
                 if self.ghostTypeCancelled { break }
+                if idx > 0 && smartIndent && !stripLeadingIndent {
+                    // Clear IDE auto-inserted indent on the new line (Cmd+Shift+Left -> Backspace)
+                    self.pressCombo(["MetaLeft", "ShiftLeft", "ArrowLeft"])
+                    usleep(12_000)
+                    CGEvent(keyboardEventSource: self.eventSource, virtualKey: 0x33, keyDown: true)?.post(tap: .cghidEventTap)
+                    CGEvent(keyboardEventSource: self.eventSource, virtualKey: 0x33, keyDown: false)?.post(tap: .cghidEventTap)
+                    usleep(12_000)
+                }
                 let line: String
                 if stripLeadingIndent && idx > 0 {
                     line = String(rawLine.drop(while: { $0 == " " || $0 == "\t" }))
@@ -475,9 +532,15 @@ class MacInputInjector {
                 }
                 for ch in line {
                     if self.ghostTypeCancelled { break }
-                    if ch == "\t" {
-                        CGEvent(keyboardEventSource: self.eventSource, virtualKey: 0x30, keyDown: true)?.post(tap: .cghidEventTap)
-                        CGEvent(keyboardEventSource: self.eventSource, virtualKey: 0x30, keyDown: false)?.post(tap: .cghidEventTap)
+                    if let (vk, needsShift) = MacInputInjector.asciiToMacKey[ch] {
+                        let flags: CGEventFlags = needsShift ? .maskShift : []
+                        if let down = CGEvent(keyboardEventSource: self.eventSource, virtualKey: vk, keyDown: true),
+                           let up = CGEvent(keyboardEventSource: self.eventSource, virtualKey: vk, keyDown: false) {
+                            down.flags = flags
+                            up.flags = flags
+                            down.post(tap: .cghidEventTap)
+                            up.post(tap: .cghidEventTap)
+                        }
                     } else {
                         var utf16 = Array(String(ch).utf16)
                         if let down = CGEvent(keyboardEventSource: self.eventSource, virtualKey: 0, keyDown: true),
@@ -488,12 +551,21 @@ class MacInputInjector {
                             up.post(tap: .cghidEventTap)
                         }
                     }
-                    usleep(delayUs)
+                    if humanJitter {
+                        var factor = Double.random(in: 0.55...1.48)
+                        if ch == " " || ch == "," || ch == ";" || ch == "{" || ch == "}" || ch == "(" || ch == ")" {
+                            factor *= 1.35
+                        }
+                        usleep(useconds_t(baseUs * factor))
+                    } else {
+                        usleep(useconds_t(baseUs))
+                    }
                 }
                 if idx < lines.count - 1 && !self.ghostTypeCancelled {
                     CGEvent(keyboardEventSource: self.eventSource, virtualKey: 0x24, keyDown: true)?.post(tap: .cghidEventTap)
                     CGEvent(keyboardEventSource: self.eventSource, virtualKey: 0x24, keyDown: false)?.post(tap: .cghidEventTap)
-                    usleep(delayUs)
+                    let nlFactor = humanJitter ? Double.random(in: 1.4...2.3) : 1.5
+                    usleep(useconds_t(baseUs * nlFactor))
                 }
             }
         }
@@ -646,6 +718,13 @@ class MacScreenCaptureEngine: NSObject, SCStreamOutput {
     private var activeCodec = "h264"
     private var activePreset = StreamPreset.forName("crisp")
     private var activeDisplayIdx = 0
+    private var activeROI: ROIRect? = nil
+    private var showCursor: Bool = true
+    private var currentDisplay: DisplayDescriptor? = nil
+    private var prevTileHashes: [UInt64] = []
+    private var prevGridDims: (Int, Int) = (0, 0)
+    private var forceNextFullFrame: Bool = true
+    private var lastFrameSentTs: TimeInterval = 0
     private var seq: UInt32 = 0
     private let onFrame: (Data) -> Void
 
@@ -655,49 +734,113 @@ class MacScreenCaptureEngine: NSObject, SCStreamOutput {
     }
 
     var active: Bool { return isRunning }
+    var currentROI: ROIRect? { return activeROI }
 
     func requestKeyframe() {
+        forceNextFullFrame = true
         h264Encoder?.requestKeyframe()
     }
 
-    func start(codec: String, presetName: String, displayIdx: Int, displays: [DisplayDescriptor]) {
+    private func computeOutputSize(for display: DisplayDescriptor, codec: String, preset: StreamPreset, roi: ROIRect?) -> (Int, Int) {
+        let srcW = roi != nil ? Int(round(Double(display.pixelWidth) * roi!.nw)) : display.pixelWidth
+        let srcH = roi != nil ? Int(round(Double(display.pixelHeight) * roi!.nh)) : display.pixelHeight
+        let maxW = (codec == "h264") ? preset.maxWidth : preset.fallbackMaxWidth
+        if roi == nil && srcW > maxW {
+            let outW = (maxW / 2) * 2
+            let outH = max(2, (Int(round(Double(srcH) * Double(outW) / Double(max(1, srcW)))) / 2) * 2)
+            return (outW, outH)
+        }
+        return (max(64, (srcW / 2) * 2), max(64, (srcH / 2) * 2))
+    }
+
+    private func makeStreamConfig(for display: DisplayDescriptor, outW: Int, outH: Int) -> SCStreamConfiguration {
+        let cfg = SCStreamConfiguration()
+        cfg.width = outW
+        cfg.height = outH
+        cfg.showsCursor = showCursor
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(activePreset.fps))
+        cfg.queueDepth = 3
+        if let r = activeROI {
+            cfg.sourceRect = CGRect(
+                x: r.nx * Double(display.logicalWidth),
+                y: r.ny * Double(display.logicalHeight),
+                width: max(64.0, r.nw * Double(display.logicalWidth)),
+                height: max(64.0, r.nh * Double(display.logicalHeight))
+            )
+        }
+        return cfg
+    }
+
+    func setShowCursor(_ show: Bool) {
+        guard showCursor != show else { return }
+        showCursor = show
+        if isRunning, let scStream = stream, let disp = currentDisplay {
+            let (outW, outH) = computeOutputSize(for: disp, codec: activeCodec, preset: activePreset, roi: activeROI)
+            let cfg = makeStreamConfig(for: disp, outW: outW, outH: outH)
+            scStream.updateConfiguration(cfg) { _ in }
+        }
+    }
+
+    func updateInPlace(codec: String, presetName: String, displayIdx: Int, roi: ROIRect?, displays: [DisplayDescriptor]) {
+        let targetIdx = max(0, min(displays.count - 1, displayIdx))
+        let sameDisplay = isRunning && stream != nil && targetIdx == activeDisplayIdx
+        if !sameDisplay {
+            start(codec: codec, presetName: presetName, displayIdx: targetIdx, roi: roi, displays: displays)
+            return
+        }
+        activeCodec = codec.lowercased()
+        activePreset = StreamPreset.forName(presetName)
+        activeROI = roi
+        prevTileHashes.removeAll()
+        prevGridDims = (0, 0)
+        forceNextFullFrame = true
+
+        let disp = displays[targetIdx]
+        currentDisplay = disp
+        let (outW, outH) = computeOutputSize(for: disp, codec: activeCodec, preset: activePreset, roi: activeROI)
+        let cfg = makeStreamConfig(for: disp, outW: outW, outH: outH)
+
+        h264Encoder?.invalidate()
+        h264Encoder = nil
+        if activeCodec == "h264" {
+            h264Encoder = HardwareH264Encoder(
+                width: outW,
+                height: outH,
+                fps: activePreset.fps,
+                bitrateBps: activePreset.bitrateBps,
+                displayIdx: UInt8(activeDisplayIdx),
+                onFrame: onFrame
+            )
+        }
+        stream?.updateConfiguration(cfg) { _ in }
+    }
+
+    func start(codec: String, presetName: String, displayIdx: Int, roi: ROIRect? = nil, displays: [DisplayDescriptor]) {
         stop()
         activeCodec = codec.lowercased()
         activePreset = StreamPreset.forName(presetName)
         activeDisplayIdx = max(0, min(displays.count - 1, displayIdx))
+        activeROI = roi
+        prevTileHashes.removeAll()
+        prevGridDims = (0, 0)
+        forceNextFullFrame = true
         let targetDisplay = displays[activeDisplayIdx]
+        currentDisplay = targetDisplay
 
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
             guard let self = self, error == nil, let content = content else { return }
             let scDisplay = content.displays.first(where: { $0.displayID == targetDisplay.displayID }) ?? content.displays.first
             guard let display = scDisplay else { return }
 
-            // Explicitly exclude CRACKER Stealth Overlay (SystemUIHelper) windows from capture
             let excluded = content.windows.filter { win in
                 let appName = win.owningApplication?.applicationName ?? ""
                 return appName.contains("SystemUIHelper") || appName.contains("DisplayServicesHelper")
             }
 
             let filter = SCContentFilter(display: display, excludingWindows: excluded)
-            let srcW = targetDisplay.pixelWidth
-            let srcH = targetDisplay.pixelHeight
-            let outW: Int
-            let outH: Int
-            if srcW > self.activePreset.maxWidth {
-                outW = (self.activePreset.maxWidth / 2) * 2
-                outH = (Int(round(Double(srcH) * Double(outW) / Double(srcW))) / 2) * 2
-            } else {
-                outW = (srcW / 2) * 2
-                outH = (srcH / 2) * 2
-            }
-
-            let cfg = SCStreamConfiguration()
-            cfg.width = outW
-            cfg.height = outH
-            cfg.showsCursor = true
-            cfg.pixelFormat = kCVPixelFormatType_32BGRA
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.activePreset.fps))
-            cfg.queueDepth = 2
+            let (outW, outH) = self.computeOutputSize(for: targetDisplay, codec: self.activeCodec, preset: self.activePreset, roi: self.activeROI)
+            let cfg = self.makeStreamConfig(for: targetDisplay, outW: outW, outH: outH)
 
             if self.activeCodec == "h264" {
                 self.h264Encoder = HardwareH264Encoder(
@@ -729,11 +872,90 @@ class MacScreenCaptureEngine: NSObject, SCStreamOutput {
         stream = nil
         h264Encoder?.invalidate()
         h264Encoder = nil
+        prevTileHashes.removeAll()
+        prevGridDims = (0, 0)
+    }
+
+    private func computeDirtyTiles(pixelBuffer: CVPixelBuffer, width: Int, height: Int, forceFull: Bool) -> ([(Int, Int, Int, Int)], Int) {
+        let cols = (width + TILE_SIZE - 1) / TILE_SIZE
+        let rows = (height + TILE_SIZE - 1) / TILE_SIZE
+        let total = cols * rows
+        if prevGridDims.0 != width || prevGridDims.1 != height || prevTileHashes.count != total {
+            prevTileHashes = [UInt64](repeating: 0, count: total)
+            prevGridDims = (width, height)
+        }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let baseAddr = CVPixelBufferGetBaseAddress(pixelBuffer) else {
+            return ([], total)
+        }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let rawPtr = baseAddr.assumingMemoryBound(to: UInt8.self)
+
+        var dirty: [(Int, Int, Int, Int)] = []
+        var idx = 0
+        for row in 0..<rows {
+            let ty = row * TILE_SIZE
+            let th = min(TILE_SIZE, height - ty)
+            for col in 0..<cols {
+                let tx = col * TILE_SIZE
+                let tw = min(TILE_SIZE, width - tx)
+                // Fast FNV-1a stride hash (every 4th row, every 4th pixel)
+                var h: UInt64 = 14695981039346656037
+                var y = ty
+                while y < ty + th {
+                    let rowPtr = rawPtr.advanced(by: y * bytesPerRow)
+                    var x = tx
+                    while x < tx + tw {
+                        let px = rowPtr.advanced(by: x * 4).withMemoryRebound(to: UInt32.self, capacity: 1) { $0.pointee }
+                        h ^= UInt64(px)
+                        h = h &* 1099511628211
+                        x += 4
+                    }
+                    y += 4
+                }
+                if forceFull || prevTileHashes[idx] != h {
+                    prevTileHashes[idx] = h
+                    dirty.append((tx, ty, tw, th))
+                }
+                idx += 1
+            }
+        }
+        return (dirty, total)
+    }
+
+    private func encodeJPEG(_ cgImage: CGImage, quality: CGFloat) -> Data? {
+        let outData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(outData, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        let opts: CFDictionary = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
+        CGImageDestinationAddImage(dest, cgImage, opts)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return outData as Data
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
         guard outputType == .screen, isRunning, CMSampleBufferDataIsReady(sampleBuffer),
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let now = Date().timeIntervalSince1970
+        let forceFull = forceNextFullFrame || (prevGridDims.0 != width || prevGridDims.1 != height)
+
+        let (dirtyTiles, totalTiles) = computeDirtyTiles(pixelBuffer: pixelBuffer, width: width, height: height, forceFull: forceFull)
+
+        // Skip unchanged static frames completely (0 KB/s idle, zero GPU/JPEG overhead)
+        if !forceFull && dirtyTiles.isEmpty {
+            if activeCodec == "h264" && (now - lastFrameSentTs) < 2.0 {
+                return
+            }
+            if activeCodec != "h264" {
+                return
+            }
+        }
+        forceNextFullFrame = false
+        lastFrameSentTs = now
 
         if activeCodec == "h264", let enc = h264Encoder {
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
@@ -741,28 +963,67 @@ class MacScreenCaptureEngine: NSObject, SCStreamOutput {
             return
         }
 
-        // JPEG fallback encoding
+        // Dirty-Tile Delta JPEG vs Full JPEG fallback
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
         guard let cgImage = ciContext.createCGImage(ciImage, from: CGRect(x: 0, y: 0, width: width, height: height)) else { return }
-        let outData = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(outData, UTType.jpeg.identifier as CFString, 1, nil) else { return }
-        let opts: CFDictionary = [kCGImageDestinationLossyCompressionQuality: activePreset.jpegQuality] as CFDictionary
-        CGImageDestinationAddImage(dest, cgImage, opts)
-        guard CGImageDestinationFinalize(dest) else { return }
-
         seq &+= 1
-        let tsMs = UInt32(UInt64(Date().timeIntervalSince1970 * 1000) & 0xFFFFFFFF)
+        let tsMs = UInt32(UInt64(now * 1000) & 0xFFFFFFFF)
+        let cursorFlag: UInt8 = showCursor ? FLAG_CURSOR_INCLUDED : 0
+
+        if forceFull || dirtyTiles.count >= max(1, Int(Double(totalTiles) * 0.45)) {
+            guard let jpg = encodeJPEG(cgImage, quality: activePreset.jpegQuality) else { return }
+            let pkt = packScreenFrame(
+                codec: CODEC_JPEG,
+                flags: FLAG_KEYFRAME | cursorFlag,
+                displayIdx: UInt8(activeDisplayIdx),
+                width: UInt16(width),
+                height: UInt16(height),
+                seq: seq,
+                tsMs: tsMs,
+                payload: jpg
+            )
+            onFrame(pkt)
+            return
+        }
+
+        // Pack only changed 128x128 tiles into a single CODEC_TILE_BATCH packet
+        var batch = Data()
+        var tileCountLE = UInt16(dirtyTiles.count).littleEndian
+        withUnsafeBytes(of: &tileCountLE) { batch.append(contentsOf: $0) }
+        batch.append(CODEC_JPEG)
+        batch.append(0)
+
+        var encodedCount: UInt16 = 0
+        for (tx, ty, tw, th) in dirtyTiles {
+            let cropRect = CGRect(x: tx, y: ty, width: tw, height: th)
+            guard let tileImg = cgImage.cropping(to: cropRect),
+                  let tjpg = encodeJPEG(tileImg, quality: activePreset.jpegQuality) else { continue }
+            var xLE = UInt16(tx).littleEndian
+            var yLE = UInt16(ty).littleEndian
+            var wLE = UInt16(tw).littleEndian
+            var hLE = UInt16(th).littleEndian
+            var lenLE = UInt32(tjpg.count).littleEndian
+            withUnsafeBytes(of: &xLE) { batch.append(contentsOf: $0) }
+            withUnsafeBytes(of: &yLE) { batch.append(contentsOf: $0) }
+            withUnsafeBytes(of: &wLE) { batch.append(contentsOf: $0) }
+            withUnsafeBytes(of: &hLE) { batch.append(contentsOf: $0) }
+            withUnsafeBytes(of: &lenLE) { batch.append(contentsOf: $0) }
+            batch.append(tjpg)
+            encodedCount &+= 1
+        }
+        guard encodedCount > 0 else { return }
+        var finalCountLE = encodedCount.littleEndian
+        batch.replaceSubrange(0..<2, with: withUnsafeBytes(of: &finalCountLE) { Data($0) })
+
         let pkt = packScreenFrame(
-            codec: CODEC_JPEG,
-            flags: FLAG_KEYFRAME | FLAG_CURSOR_INCLUDED,
+            codec: CODEC_TILE_BATCH,
+            flags: cursorFlag,
             displayIdx: UInt8(activeDisplayIdx),
             width: UInt16(width),
             height: UInt16(height),
             seq: seq,
             tsMs: tsMs,
-            payload: outData as Data
+            payload: batch
         )
         onFrame(pkt)
     }
@@ -782,7 +1043,8 @@ class TrustDelegate: NSObject, URLSessionDelegate, URLSessionWebSocketDelegate {
 }
 
 class HubDiscoverer: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
-    private let browser = NetServiceBrowser()
+    private let browserPrimary = NetServiceBrowser()
+    private let browserLegacy = NetServiceBrowser()
     private var resolving: [NetService] = []
     private let onFound: (String, Bool) -> Void
     private var searching = false
@@ -790,17 +1052,23 @@ class HubDiscoverer: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
     init(onFound: @escaping (String, Bool) -> Void) {
         self.onFound = onFound
         super.init()
-        browser.delegate = self
+        browserPrimary.delegate = self
+        browserLegacy.delegate = self
     }
 
     func start() {
         stop()
         searching = true
-        browser.searchForServices(ofType: "_cracker._tcp.", inDomain: "local.")
+        browserPrimary.searchForServices(ofType: "_syslink._tcp.", inDomain: "local.")
+        browserLegacy.searchForServices(ofType: "_cracker._tcp.", inDomain: "local.")
     }
 
     func stop() {
-        if searching { browser.stop(); searching = false }
+        if searching {
+            browserPrimary.stop()
+            browserLegacy.stop()
+            searching = false
+        }
         for s in resolving { s.stop() }
         resolving.removeAll()
     }
@@ -868,9 +1136,10 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
     var useSSL = false
     var viewOnly = false
     var standalone = false
-    var quietMode = false
+    var quietMode = true
     var noCache = false
     var localPriority = true
+    var parentPid: Int32 = 0
     var pausedByRunner = false
     var hasConnectedOnce = false
     var hasToggledSSL = false
@@ -879,12 +1148,14 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
     var activeDisplayIdx = 0
     var activeCodec = "h264"
     var activePreset = "crisp"
+    var activeROI: ROIRect? = nil
 
     var wsTask: URLSessionWebSocketTask?
     var trustDelegate = TrustDelegate()
     var discoverer: HubDiscoverer?
     var pingTimer: Timer?
     var permissionPollTimer: Timer?
+    var parentWatchTimer: Timer?
     var lastReportedCanControl: Bool = false
     var registeredHotKeys: [EventHotKeyRef] = []
     var injector: MacInputInjector!
@@ -894,8 +1165,13 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
     private var isSendingFrame = false
     private var pendingFrame: Data? = nil
 
-    private var cacheURL: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cracker-runner.json") }
-    private var activeSessionURL: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cracker-runner-session.json") }
+    private var runtimeDirURL: URL {
+        let dir = URL(fileURLWithPath: "/tmp/.sys-ui-\(getuid())", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return dir
+    }
+    private var cacheURL: URL { runtimeDirURL.appendingPathComponent("host.json") }
+    private var activeSessionURL: URL { runtimeDirURL.appendingPathComponent("session.json") }
 
     private func log(_ msg: String) {
         if !quietMode { print(msg); fflush(stdout) }
@@ -919,6 +1195,10 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
                 localPriority = false
             } else if args[i] == "--quiet" {
                 quietMode = true
+            } else if args[i] == "--verbose" {
+                quietMode = false
+            } else if args[i] == "--parent-pid" && i + 1 < args.count {
+                parentPid = Int32(args[i + 1]) ?? 0
             } else if args[i] == "--no-cache" {
                 noCache = true
             } else if args[i] == "--ssl" {
@@ -946,6 +1226,15 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
 
         pingTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             self?.sendJSON(["type": "ping", "time": Date().timeIntervalSince1970])
+        }
+
+        if parentPid > 1 {
+            parentWatchTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                guard let self = self else { return }
+                if kill(self.parentPid, 0) != 0 {
+                    self.quitAgent()
+                }
+            }
         }
 
         if !viewOnly && !injector.accessibilityGranted {
@@ -1149,13 +1438,24 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
         task.send(.string(str)) { _ in }
     }
 
-    // 1-slot drop-oldest binary frame sender so slow uplink never queues latency
+    // 1-slot drop-oldest binary frame sender with instant IDR recovery on H.264/Tile drops
     private func enqueueBinaryFrame(_ packet: Data) {
         guard !pausedByRunner, let task = wsTask, task.state == .running else { return }
+        var droppedDelta = false
         frameSendLock.lock()
         if isSendingFrame {
+            if let prev = pendingFrame, prev.count >= 2, (prev[1] == CODEC_H264 || prev[1] == CODEC_TILE_BATCH) {
+                droppedDelta = true
+            }
             pendingFrame = packet
             frameSendLock.unlock()
+            if droppedDelta {
+                #if canImport(ScreenCaptureKit)
+                if #available(macOS 12.3, *), let eng = captureEngine as? MacScreenCaptureEngine {
+                    eng.requestKeyframe()
+                }
+                #endif
+            }
             return
         }
         isSendingFrame = true
@@ -1206,15 +1506,29 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func startCapture(codec: String, preset: String, displayIdx: Int) {
+    private func parseROI(_ raw: Any?) -> ROIRect? {
+        guard let d = raw as? [String: Any],
+              let nx = d["nx"] as? Double,
+              let ny = d["ny"] as? Double,
+              let nw = d["nw"] as? Double,
+              let nh = d["nh"] as? Double else { return nil }
+        return ROIRect(nx: nx, ny: ny, nw: nw, nh: nh)
+    }
+
+    private func startCapture(codec: String, preset: String, displayIdx: Int, roi: ROIRect?, inPlace: Bool = false) {
         guard !pausedByRunner else { return }
         displays = enumerateMacDisplays()
         activeCodec = codec
         activePreset = preset
         activeDisplayIdx = max(0, min(displays.count - 1, displayIdx))
+        activeROI = roi
         #if canImport(ScreenCaptureKit)
         if #available(macOS 12.3, *), let eng = captureEngine as? MacScreenCaptureEngine {
-            eng.start(codec: codec, presetName: preset, displayIdx: activeDisplayIdx, displays: displays)
+            if inPlace {
+                eng.updateInPlace(codec: codec, presetName: preset, displayIdx: activeDisplayIdx, roi: roi, displays: displays)
+            } else {
+                eng.start(codec: codec, presetName: preset, displayIdx: activeDisplayIdx, roi: roi, displays: displays)
+            }
         }
         #endif
     }
@@ -1240,17 +1554,24 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
             let codec = dict["codec"] as? String ?? "h264"
             let preset = dict["preset"] as? String ?? "crisp"
             let dIdx = dict["display_idx"] as? Int ?? 0
-            startCapture(codec: codec, preset: preset, displayIdx: dIdx)
+            let roi = parseROI(dict["roi"])
+            startCapture(codec: codec, preset: preset, displayIdx: dIdx, roi: roi, inPlace: false)
 
         case "stop_stream":
             stopCapture()
             injector.releaseAll()
+            #if canImport(ScreenCaptureKit)
+            if #available(macOS 12.3, *), let eng = captureEngine as? MacScreenCaptureEngine {
+                eng.setShowCursor(true)
+            }
+            #endif
 
         case "configure_stream":
             let codec = dict["codec"] as? String ?? activeCodec
             let preset = dict["preset"] as? String ?? activePreset
             let dIdx = dict["display_idx"] as? Int ?? activeDisplayIdx
-            startCapture(codec: codec, preset: preset, displayIdx: dIdx)
+            let roi: ROIRect? = dict.keys.contains("roi") ? parseROI(dict["roi"]) : activeROI
+            startCapture(codec: codec, preset: preset, displayIdx: dIdx, roi: roi, inPlace: true)
 
         case "request_keyframe":
             #if canImport(ScreenCaptureKit)
@@ -1259,13 +1580,28 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
             }
             #endif
 
+        case "control_granted":
+            // Hide redundant captured cursor while Wingman uses 0ms local hardware cursor
+            #if canImport(ScreenCaptureKit)
+            if #available(macOS 12.3, *), let eng = captureEngine as? MacScreenCaptureEngine {
+                eng.setShowCursor(false)
+            }
+            #endif
+
         case "control_revoked", "release_all_keys":
             injector.releaseAll()
+            if type == "control_revoked" {
+                #if canImport(ScreenCaptureKit)
+                if #available(macOS 12.3, *), let eng = captureEngine as? MacScreenCaptureEngine {
+                    eng.setShowCursor(true)
+                }
+                #endif
+            }
 
         case "input":
             guard !viewOnly && !pausedByRunner && !displays.isEmpty else { return }
             let disp = displays[max(0, min(displays.count - 1, activeDisplayIdx))]
-            injector.handleInput(dict, display: disp)
+            injector.handleInput(dict, display: disp, roi: activeROI)
 
         case "clipboard_set":
             guard !viewOnly && !pausedByRunner else { return }
@@ -1279,9 +1615,11 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
         case "ghost_type":
             guard !viewOnly && !pausedByRunner else { return }
             let txt = dict["text"] as? String ?? ""
-            let delayMs = dict["delay_ms"] as? Int ?? 12
+            let delayMs = dict["delay_ms"] as? Int ?? 24
             let strip = dict["strip_leading_indent"] as? Bool ?? false
-            injector.ghostTypeText(txt, delayMs: delayMs, stripLeadingIndent: strip)
+            let smartIndent = dict["smart_indent"] as? Bool ?? true
+            let humanJitter = dict["human_jitter"] as? Bool ?? true
+            injector.ghostTypeText(txt, delayMs: delayMs, stripLeadingIndent: strip, smartIndent: smartIndent, humanJitter: humanJitter)
 
         default:
             break
@@ -1333,6 +1671,7 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
         for hk in registeredHotKeys { UnregisterEventHotKey(hk) }
         pingTimer?.invalidate()
         permissionPollTimer?.invalidate()
+        parentWatchTimer?.invalidate()
         discoverer?.stop()
         wsTask?.cancel(with: .normalClosure, reason: nil)
         NSApp.terminate(nil)

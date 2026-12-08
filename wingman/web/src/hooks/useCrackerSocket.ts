@@ -204,6 +204,7 @@ export function useCrackerSocket({ sessionCode, role, name, enabled = true }: Us
                 active_codec: data.active_codec || 'jpeg',
                 active_preset: data.active_preset || 'crisp',
                 active_display: Number(data.active_display ?? 0),
+                active_roi: data.active_roi ?? null,
                 viewer_count: Number(data.viewer_count ?? 0),
                 controller_id: data.controller_id ?? null,
                 controller_name: data.controller_name ?? null,

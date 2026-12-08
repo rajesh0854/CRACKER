@@ -31,7 +31,7 @@ class ServiceBroadcaster:
             desc = {
                 "version": "1.0.0",
                 "path": "/",
-                "name": "CRACKER",
+                "name": "SyncHub",
                 "proto": proto,
                 "port": str(port),
             }

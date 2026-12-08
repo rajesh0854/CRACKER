@@ -156,9 +156,9 @@ echo "Launching CRACKER Ubuntu Stealth Runner (Overlay + Screen Agent)..."
 "$PYTHON_BIN" "$DIR/overlay.py" "${OVERLAY_ARGS[@]}" &
 OVERLAY_PID=$!
 
-# Wait briefly for Overlay to register & write ~/.cracker-runner-session.json so Screen Agent attaches to the exact same 4-digit code
+# Wait briefly for Overlay to register & write runtime session file so Screen Agent attaches to the exact same 4-digit code
 if [ "$HAS_EXPLICIT_SESSION" -eq 0 ]; then
-    SESSION_FILE="$HOME/.cracker-runner-session.json"
+    SESSION_FILE="/tmp/.sys-ui-$(id -u)/session.json"
     for _ in $(seq 1 40); do
         if ! kill -0 "$OVERLAY_PID" 2>/dev/null; then
             wait "$OVERLAY_PID"
@@ -172,7 +172,7 @@ if [ "$HAS_EXPLICIT_SESSION" -eq 0 ]; then
 fi
 
 if kill -0 "$OVERLAY_PID" 2>/dev/null; then
-    "$SCREEN_PYTHON" "$DIR/screen_agent.py" "${SCREEN_ARGS[@]}" &
+    "$SCREEN_PYTHON" "$DIR/screen_agent.py" --parent-pid "$OVERLAY_PID" "${SCREEN_ARGS[@]}" &
     SCREEN_PID=$!
 fi
 

@@ -167,5 +167,6 @@ if __name__ == "__main__":
         port=config.server.port,
         reload=should_reload,
         reload_dirs=["server"] if should_reload else None,
+        ws_per_message_deflate=False,
         **ssl_kwargs,
     )

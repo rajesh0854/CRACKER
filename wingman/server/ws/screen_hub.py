@@ -10,6 +10,7 @@ SCREEN_MAGIC = 0x53  # 'S'
 CODEC_H264 = 1
 CODEC_JPEG = 2
 CODEC_WEBP = 3
+CODEC_TILE_BATCH = 4
 FLAG_KEYFRAME = 0x01
 
 
@@ -46,7 +47,7 @@ class ViewerSession:
             return False
 
         request_idr = False
-        if codec == CODEC_H264:
+        if codec in (CODEC_H264, CODEC_TILE_BATCH):
             if self.needs_keyframe:
                 if not is_keyframe:
                     self.frames_dropped += 1
@@ -54,7 +55,7 @@ class ViewerSession:
                 self.needs_keyframe = False
 
             if self.latest_frame is not None:
-                # Viewer is falling behind on H.264 delta stream — drop queued frame and demand IDR
+                # Viewer is falling behind on delta stream — drop queued frame and demand keyframe
                 self.frames_dropped += 1
                 if not is_keyframe:
                     self.latest_frame = None
@@ -81,6 +82,7 @@ class ScreenSessionRoom:
         self.active_codec: str = "jpeg"
         self.active_preset: str = "crisp"
         self.active_display: int = 0
+        self.active_roi: Optional[Dict[str, float]] = None
         self.viewers: Dict[WebSocket, ViewerSession] = {}
         self.controller_ws: Optional[WebSocket] = None
         self.controller_id: Optional[str] = None
@@ -117,6 +119,7 @@ class ScreenSessionRoom:
             "active_codec": self.active_codec,
             "active_preset": self.active_preset,
             "active_display": self.active_display,
+            "active_roi": self.active_roi,
             "viewer_count": len(self.accepted_viewers),
             "controller_id": self.controller_id,
             "controller_name": self.controller_name,
@@ -198,6 +201,7 @@ class ScreenConnectionHub:
                 "active_codec": "jpeg",
                 "active_preset": "crisp",
                 "active_display": 0,
+                "active_roi": None,
                 "viewer_count": 0,
                 "controller_id": None,
                 "controller_name": None,
@@ -469,9 +473,9 @@ class ScreenConnectionHub:
             if viewer.enqueue_frame(frame_bytes, codec, is_keyframe):
                 need_idr = True
 
-        if need_idr and codec == CODEC_H264:
+        if need_idr and codec in (CODEC_H264, CODEC_TILE_BATCH):
             now = time.time()
-            if now - room._last_idr_req_ts >= 0.5:
+            if now - room._last_idr_req_ts >= 0.4:
                 room._last_idr_req_ts = now
                 await room.send_to_agent({"type": "request_keyframe"})
 
@@ -621,7 +625,24 @@ class ScreenConnectionHub:
             display_idx = data.get("display_idx")
             if isinstance(display_idx, int) and display_idx >= 0 and display_idx != room.active_display:
                 room.active_display = display_idx
+                room.active_roi = None
                 changed = True
+            if "roi" in data:
+                roi_val = data.get("roi")
+                if roi_val is None:
+                    if room.active_roi is not None:
+                        room.active_roi = None
+                        changed = True
+                elif isinstance(roi_val, dict):
+                    try:
+                        nx = max(0.0, min(0.95, float(roi_val.get("nx", 0.0))))
+                        ny = max(0.0, min(0.95, float(roi_val.get("ny", 0.0))))
+                        nw = max(0.05, min(1.0 - nx, float(roi_val.get("nw", 1.0))))
+                        nh = max(0.05, min(1.0 - ny, float(roi_val.get("nh", 1.0))))
+                        room.active_roi = {"nx": nx, "ny": ny, "nw": nw, "nh": nh}
+                        changed = True
+                    except Exception:
+                        pass
             codec_force = data.get("codec")
             if codec_force in ("h264", "jpeg", "webp"):
                 agent_codecs = [c.lower() for c in (room.agent_info.get("codecs") or ["jpeg"])]
@@ -636,6 +657,7 @@ class ScreenConnectionHub:
                     "codec": room.active_codec,
                     "preset": room.active_preset,
                     "display_idx": room.active_display,
+                    "roi": room.active_roi,
                 })
                 await self._broadcast_status_everywhere(room)
 

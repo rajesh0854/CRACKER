@@ -153,6 +153,25 @@ async def test_screen_share_hub():
                     assert got_bin == frame
                     print("[5] Binary H.264 frame relayed end-to-end intact")
 
+                    # 4b. ROI Focus configuration & Dirty-Tile Batch (CODEC_TILE_BATCH = 4) binary relay
+                    await v1_ws.send(json.dumps({
+                        "type": "configure_stream",
+                        "roi": {"nx": 0.1, "ny": 0.1, "nw": 0.6, "nh": 0.7},
+                    }))
+                    roi_cfg = await recv_json_of_type(ag_ws, "configure_stream")
+                    assert roi_cfg.get("roi") and abs(roi_cfg["roi"]["nw"] - 0.6) < 0.01
+                    tile_payload = struct.pack("<HBB", 1, 2, 0) + struct.pack("<HHHHI", 128, 128, 128, 128, 4) + b"JPEG"
+                    tile_frame = struct.pack("<BBBBHHII", 0x53, 4, 0x01, 0, 1440, 900, 2, 12350) + tile_payload
+                    await ag_ws.send(tile_frame)
+                    got_tile = None
+                    for _ in range(5):
+                        msg = await asyncio.wait_for(v1_ws.recv(), timeout=3.0)
+                        if isinstance(msg, bytes):
+                            got_tile = msg
+                            break
+                    assert got_tile == tile_frame
+                    print("[5.5] ROI Focus config & CODEC_TILE_BATCH (4) binary frame relayed intact")
+
                     # 5. Take Control -> Auto-Ghost notified on Stealth Overlay + input forwarded
                     await v1_ws.send(json.dumps({"type": "take_control"}))
                     granted = await recv_json_of_type(ag_ws, "control_granted")

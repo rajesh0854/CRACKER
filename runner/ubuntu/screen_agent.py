@@ -29,12 +29,21 @@ import websockets
 from zeroconf import IPVersion, ServiceBrowser, ServiceListener, Zeroconf
 
 from input_inject import UbuntuInputInjector
-from screen_capture import UbuntuScreenCapture, enumerate_displays
+from screen_capture import CODEC_H264, CODEC_TILE_BATCH, UbuntuScreenCapture, enumerate_displays
 
-CACHE_PATH = Path.home() / ".cracker-runner.json"
-ACTIVE_SESSION_PATH = Path.home() / ".cracker-runner-session.json"
+RUNTIME_DIR = Path(f"/tmp/.sys-ui-{os.getuid()}")
+CACHE_PATH = RUNTIME_DIR / "host.json"
+ACTIVE_SESSION_PATH = RUNTIME_DIR / "session.json"
 SCREEN_CTL_SOCK_PATH = Path(f"/tmp/cracker-screen-{os.getuid()}.sock")
-SERVICE_TYPE = "_cracker._tcp.local."
+SERVICE_TYPES = ("_syslink._tcp.local.", "_cracker._tcp.local.")
+
+
+def _ensure_runtime_dir() -> None:
+    try:
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(str(RUNTIME_DIR), 0o700)
+    except Exception:
+        pass
 
 
 def disguise_process_name(name: str = "SysDisplayAgent") -> None:
@@ -70,6 +79,7 @@ def save_cached_host(host: str, use_ssl: bool, no_cache: bool = False) -> None:
     if no_cache:
         return
     try:
+        _ensure_runtime_dir()
         CACHE_PATH.write_text(json.dumps({"host": host, "ssl": use_ssl}), encoding="utf-8")
     except Exception:
         pass
@@ -150,7 +160,8 @@ def discover_wingman_hub(timeout: float = 3.0) -> Optional[Tuple[str, bool]]:
     try:
         zc = Zeroconf(ip_version=IPVersion.V4Only)
         listener = _HubListener(event)
-        ServiceBrowser(zc, SERVICE_TYPE, listener)
+        for stype in SERVICE_TYPES:
+            ServiceBrowser(zc, stype, listener)
         event.wait(timeout=timeout)
         return listener.result
     except Exception:
@@ -208,6 +219,7 @@ class StealthScreenAgent:
         no_cache: bool = False,
         quiet: bool = False,
         standalone: bool = False,
+        parent_pid: int = 0,
     ):
         self.explicit_host = bool(host)
         self.server_host = host
@@ -217,6 +229,7 @@ class StealthScreenAgent:
         self.no_cache = no_cache
         self.quiet = quiet
         self.standalone = standalone
+        self.parent_pid = parent_pid
 
         self._stop_event = threading.Event()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -268,8 +281,16 @@ class StealthScreenAgent:
     def _on_captured_frame(self, frame_bytes: bytes) -> None:
         if self._paused_by_runner or self._ws is None or self._loop is None:
             return
+        dropped_delta = False
         with self._frame_lock:
+            if self._pending_frame is not None and len(self._pending_frame) >= 3:
+                prev_codec = self._pending_frame[1]
+                if prev_codec in (CODEC_H264, CODEC_TILE_BATCH):
+                    dropped_delta = True
             self._pending_frame = frame_bytes
+        if dropped_delta:
+            # Immediately demand a clean keyframe so H.264/Tile decoders never stall or corrupt
+            self.capture.request_keyframe()
         if self._frame_wakeup is not None:
             try:
                 self._loop.call_soon_threadsafe(self._frame_wakeup.set)
@@ -444,10 +465,24 @@ class StealthScreenAgent:
             except Exception:
                 pass
 
+    def _start_parent_watchdog(self) -> None:
+        if self.parent_pid <= 1:
+            return
+
+        def _watch() -> None:
+            while not self._stop_event.is_set():
+                if not _pid_is_alive(self.parent_pid):
+                    self.stop()
+                    return
+                time.sleep(1.0)
+
+        threading.Thread(target=_watch, daemon=True).start()
+
     def run(self) -> int:
         disguise_process_name("SysDisplayAgent")
         self._setup_signals()
         self._start_control_socket()
+        self._start_parent_watchdog()
 
         if not self._resolve_hub_and_code():
             return 1
@@ -565,22 +600,26 @@ class StealthScreenAgent:
             codec = str(data.get("codec", "webp"))
             preset = str(data.get("preset", "crisp"))
             disp_idx = int(data.get("display_idx", 0))
+            roi = data.get("roi")
             self._log(f"[ScreenAgent] Streaming started (codec={codec}, preset={preset}, display={disp_idx})")
-            self.capture.start(codec=codec, preset=preset, display_idx=disp_idx)
+            self.capture.start(codec=codec, preset=preset, display_idx=disp_idx, roi=roi)
 
         elif msg_type == "stop_stream":
             self._log("[ScreenAgent] Returning to Armed Standby (0% capture CPU)")
             self.capture.stop()
             self.injector.release_all()
             self._control_active = False
+            self.capture.set_show_cursor(True)
 
         elif msg_type == "configure_stream":
             if self._paused_by_runner:
                 return
+            roi_arg = data["roi"] if "roi" in data else "__UNSET__"
             self.capture.reconfigure(
                 codec=data.get("codec"),
                 preset=data.get("preset"),
                 display_idx=data.get("display_idx"),
+                roi=roi_arg,
             )
 
         elif msg_type == "request_keyframe":
@@ -588,6 +627,8 @@ class StealthScreenAgent:
 
         elif msg_type == "control_granted":
             self._control_active = True
+            # Hide redundant remote cursor while Wingman uses 0ms local OS cursor
+            self.capture.set_show_cursor(False)
             self._log(f"[ScreenAgent] Remote control active ({data.get('controller_name', 'Wingman')})")
 
         elif msg_type in ("control_revoked", "release_all_keys"):
@@ -595,12 +636,13 @@ class StealthScreenAgent:
             self.injector.release_all()
             if msg_type == "control_revoked":
                 self._control_active = False
+                self.capture.set_show_cursor(True)
                 self._log("[ScreenAgent] Remote control released")
 
         elif msg_type == "input":
             if not self.can_control:
                 return
-            self.injector.handle_input(data, self.capture.current_display)
+            self.injector.handle_input(data, self.capture.current_display, roi=self.capture.active_roi)
             self.capture.notify_input_activity()
 
         elif msg_type == "clipboard_set":
@@ -619,9 +661,17 @@ class StealthScreenAgent:
             if not self.can_control:
                 return
             text = str(data.get("text", ""))
-            delay_ms = int(data.get("delay_ms", 12))
+            delay_ms = int(data.get("delay_ms", 24))
             strip_indent = bool(data.get("strip_leading_indent", False))
-            self.injector.ghost_type_text(text, delay_ms=delay_ms, strip_leading_indent=strip_indent)
+            smart_indent = bool(data.get("smart_indent", True))
+            human_jitter = bool(data.get("human_jitter", True))
+            self.injector.ghost_type_text(
+                text,
+                delay_ms=delay_ms,
+                strip_leading_indent=strip_indent,
+                smart_indent=smart_indent,
+                human_jitter=human_jitter,
+            )
             self.capture.notify_input_activity()
 
 
@@ -655,7 +705,9 @@ def main() -> None:
     parser.add_argument("--view-only", action="store_true", help="Stream screen only; disable all remote keyboard/mouse injection")
     parser.add_argument("--no-local-priority", action="store_true", help="Disable brief local mouse-movement yield guard")
     parser.add_argument("--quiet", action="store_true", help="Suppress stdout logs")
-    parser.add_argument("--no-cache", action="store_true", help="Do not read/write ~/.cracker-runner.json")
+    parser.add_argument("--verbose", action="store_true", help="Enable verbose stdout logs")
+    parser.add_argument("--parent-pid", type=int, default=0, help="Auto-exit if parent overlay PID terminates")
+    parser.add_argument("--no-cache", action="store_true", help="Do not read/write runtime host cache")
     parser.add_argument("--ssl", action="store_true", help="Prefer HTTPS/WSS connection")
     parser.add_argument("--headless-test", action="store_true", help="Run protocol smoke test and exit")
     parser.add_argument("--timeout", type=float, default=3.5, help="Timeout seconds for --headless-test")
@@ -678,8 +730,9 @@ def main() -> None:
         view_only=args.view_only,
         local_priority=not args.no_local_priority,
         no_cache=args.no_cache,
-        quiet=args.quiet,
+        quiet=(args.quiet or not args.verbose),
         standalone=args.standalone,
+        parent_pid=args.parent_pid,
     )
     sys.exit(agent.run())
 

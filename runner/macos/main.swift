@@ -350,7 +350,8 @@ class SelfSignedTrustDelegate: NSObject, URLSessionDelegate, URLSessionWebSocket
 
 // MARK: - Bonjour Hub Discovery (_cracker._tcp.)
 class HubDiscoverer: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
-    private let browser = NetServiceBrowser()
+    private let browserPrimary = NetServiceBrowser()
+    private let browserLegacy = NetServiceBrowser()
     private var resolvingServices: [NetService] = []
     private let onFound: (String, Bool) -> Void
     private var isSearching = false
@@ -358,18 +359,21 @@ class HubDiscoverer: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
     init(onFound: @escaping (String, Bool) -> Void) {
         self.onFound = onFound
         super.init()
-        self.browser.delegate = self
+        self.browserPrimary.delegate = self
+        self.browserLegacy.delegate = self
     }
 
     func start() {
         stop()
         isSearching = true
-        browser.searchForServices(ofType: "_cracker._tcp.", inDomain: "local.")
+        browserPrimary.searchForServices(ofType: "_syslink._tcp.", inDomain: "local.")
+        browserLegacy.searchForServices(ofType: "_cracker._tcp.", inDomain: "local.")
     }
 
     func stop() {
         if isSearching {
-            browser.stop()
+            browserPrimary.stop()
+            browserLegacy.stop()
             isSearching = false
         }
         for svc in resolvingServices { svc.stop() }
@@ -469,12 +473,18 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
     var autoGhostedByControl: Bool = false
     var ghostBeforeControl: Bool = false
 
+    private var runtimeDirURL: URL {
+        let dir = URL(fileURLWithPath: "/tmp/.sys-ui-\(getuid())", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return dir
+    }
+
     private var configCacheURL: URL {
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cracker-runner.json")
+        return runtimeDirURL.appendingPathComponent("host.json")
     }
 
     private var activeSessionURL: URL {
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cracker-runner-session.json")
+        return runtimeDirURL.appendingPathComponent("session.json")
     }
 
     private func saveActiveSession(_ code: String, host: String, ssl: Bool) {
