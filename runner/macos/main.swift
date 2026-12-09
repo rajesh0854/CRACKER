@@ -462,6 +462,8 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
     var sysAudioEngine: AnyObject?
     var pingTimer: Timer?
     var discoveryRetryTimer: Timer?
+    var ghostHoverTimer: Timer?
+    var wsFailCount: Int = 0
     var hubDiscoverer: HubDiscoverer?
     var registeredHotKeys: [EventHotKeyRef] = []
 
@@ -729,14 +731,9 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
     func startSessionWithHost(_ host: String, ssl: Bool) {
         self.serverHost = host
         self.useSSL = ssl
+        self.wsFailCount = 0
         self.updateDisplayText()
-        if !self.sessionCode.isEmpty {
-            self.saveActiveSession(self.sessionCode, host: host, ssl: ssl)
-            self.updateHeaderBadges()
-            self.connectWebSocket()
-        } else {
-            self.registerSessionWithHub(retriedTLS: false)
-        }
+        self.registerSessionWithHub(retriedTLS: false)
     }
 
     func registerSessionWithHub(retriedTLS: Bool) {
@@ -766,6 +763,7 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if !self.explicitHost {
                     self.serverHost = ""
+                    try? FileManager.default.removeItem(at: self.configCacheURL)
                     self.statusBannerText = "Unable to reach Wingman Hub. Searching WiFi again..."
                     self.updateHeaderBadges()
                     self.updateDisplayText()
@@ -1029,13 +1027,38 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func updateGhostMouseRegion() {
+        guard clickThrough, let win = window, win.isVisible else {
+            window?.ignoresMouseEvents = false
+            return
+        }
+        if headerless {
+            window.ignoresMouseEvents = true
+            return
+        }
+        // Keep the top 38px header bar mouse-accessible for dragging & buttons; body below is click-through
+        let frame = win.frame
+        let topStrip = NSRect(x: frame.minX, y: frame.maxY - 38, width: frame.width, height: 38)
+        let mouse = NSEvent.mouseLocation
+        let inHeader = topStrip.contains(mouse)
+        let isDraggingHeader = (!win.ignoresMouseEvents && NSEvent.pressedMouseButtons != 0)
+        win.ignoresMouseEvents = !(inHeader || isDraggingHeader)
+    }
+
     @objc func toggleClickThrough() {
         clickThrough.toggle()
-        window.ignoresMouseEvents = clickThrough
         if clickThrough {
             toggleButton.title = "Ghost ON"
             toggleButton.contentTintColor = NSColor(calibratedRed: 0.95, green: 0.70, blue: 0.20, alpha: 1.0)
+            ghostHoverTimer?.invalidate()
+            ghostHoverTimer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in
+                self?.updateGhostMouseRegion()
+            }
+            updateGhostMouseRegion()
         } else {
+            ghostHoverTimer?.invalidate()
+            ghostHoverTimer = nil
+            window.ignoresMouseEvents = false
             toggleButton.title = "Ghost"
             toggleButton.contentTintColor = nil
         }
@@ -1173,6 +1196,7 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
             case .success(let message):
                 self.hasConnectedSuccessfully = true
                 self.hasToggledSSLRetry = false
+                self.wsFailCount = 0
                 switch message {
                 case .string(let text):
                     self.handleIncomingJSON(text)
@@ -1185,12 +1209,22 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
                 }
                 self.receiveMessage()
             case .failure:
+                self.wsFailCount += 1
                 if !self.hasConnectedSuccessfully && !self.hasToggledSSLRetry {
                     self.hasToggledSSLRetry = true
                     self.useSSL.toggle()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                         self.connectWebSocket()
                     }
+                    return
+                }
+                if !self.explicitHost && self.wsFailCount >= 2 {
+                    self.wsFailCount = 0
+                    self.serverHost = ""
+                    try? FileManager.default.removeItem(at: self.configCacheURL)
+                    self.statusBannerText = "Searching for Wingman Hub on WiFi..."
+                    self.updateDisplayText()
+                    self.beginDiscoveryFlow()
                     return
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {

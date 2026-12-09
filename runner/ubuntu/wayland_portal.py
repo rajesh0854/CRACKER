@@ -76,6 +76,8 @@ class WaylandPortalSession:
         self._session_handle: str = ""
         self._node_id: int = 0
         self._pw_fd: int = -1
+        self._logical_width: int = 0
+        self._logical_height: int = 0
         self._stream_width: int = 1920
         self._stream_height: int = 1080
         self._can_input: bool = False
@@ -85,7 +87,10 @@ class WaylandPortalSession:
         # GStreamer pipeline state
         self._pipeline: Any = None
         self._appsink: Any = None
+        self._capturing: bool = False
+        self._first_frame_logged: bool = False
         self._latest_frame: Optional[Tuple[bytes, int, int]] = None
+        self._cached_frame: Optional[Tuple[bytes, int, int]] = None
         self._frame_event = threading.Event()
         self._frame_lock = threading.Lock()
 
@@ -187,6 +192,10 @@ class WaylandPortalSession:
             if not done_ev.wait(timeout=timeout_s):
                 return 2, {}
             return result_holder["code"], result_holder["results"]
+        except Exception as e:
+            self._last_error = f"{iface}.{method} failed: {e}"
+            print(f"[WaylandPortal] {self._last_error}", flush=True)
+            return 2, {"_error": str(e)}
         finally:
             try:
                 self._bus.signal_unsubscribe(sub_id)
@@ -239,7 +248,7 @@ class WaylandPortalSession:
                 dev_opts: Dict[str, Any] = {
                     "handle_token": GLib.Variant("s", dev_tok),
                     "types": GLib.Variant("u", 3),        # 1=Keyboard | 2=Pointer
-                    "persist_mode": GLib.Variant("u", 2), # Persist until explicitly revoked
+                    "persist_mode": GLib.Variant("u", 2), # Persist until explicitly revoked (portal v2)
                 }
                 if restore_token:
                     dev_opts["restore_token"] = GLib.Variant("s", restore_token)
@@ -250,19 +259,36 @@ class WaylandPortalSession:
                     dev_tok,
                     timeout_s=10.0,
                 )
+                if dcode != 0:
+                    # Fallback for xdg-desktop-portal v1 where RemoteDesktop.SelectDevices has no persist_mode
+                    dev_tok2 = f"cracker_dev_{uuid.uuid4().hex[:10]}"
+                    dev_opts2: Dict[str, Any] = {
+                        "handle_token": GLib.Variant("s", dev_tok2),
+                        "types": GLib.Variant("u", 3),
+                    }
+                    dcode, _ = self._call_portal_request(
+                        REMOTE_DESKTOP_IFACE,
+                        "SelectDevices",
+                        GLib.Variant("(oa{sv})", (session_handle, dev_opts2)),
+                        dev_tok2,
+                        timeout_s=10.0,
+                    )
                 self._can_input = (dcode == 0)
 
             # 3. SelectSources (Monitor screen capture)
+            # IMPORTANT: XDG Desktop Portal forbids persist_mode/restore_token on ScreenCast.SelectSources
+            # when combined with a RemoteDesktop session!
             src_tok = f"cracker_src_{uuid.uuid4().hex[:10]}"
             src_opts: Dict[str, Any] = {
                 "handle_token": GLib.Variant("s", src_tok),
                 "types": GLib.Variant("u", 1),        # 1=Monitor
                 "multiple": GLib.Variant("b", False),
                 "cursor_mode": GLib.Variant("u", 2),  # 2=Embedded cursor
-                "persist_mode": GLib.Variant("u", 2),
             }
-            if restore_token:
-                src_opts["restore_token"] = GLib.Variant("s", restore_token)
+            if not enable_remote_desktop:
+                src_opts["persist_mode"] = GLib.Variant("u", 2)
+                if restore_token:
+                    src_opts["restore_token"] = GLib.Variant("s", restore_token)
             scode, _ = self._call_portal_request(
                 SCREENCAST_IFACE,
                 "SelectSources",
@@ -292,6 +318,10 @@ class WaylandPortalSession:
             if new_token:
                 _save_restore_token(new_token)
 
+            if enable_remote_desktop:
+                granted_devices = int(st_res.get("devices", 0) or 0)
+                self._can_input = bool(granted_devices & 3)
+
             streams = st_res.get("streams") or []
             if not streams:
                 self._last_error = "Portal returned no PipeWire streams"
@@ -302,10 +332,12 @@ class WaylandPortalSession:
             if isinstance(stream_props, dict) and "size" in stream_props:
                 sz = stream_props["size"]
                 if isinstance(sz, (tuple, list)) and len(sz) == 2:
-                    self._stream_width = max(64, int(sz[0]))
-                    self._stream_height = max(64, int(sz[1]))
+                    self._logical_width = max(64, int(sz[0]))
+                    self._logical_height = max(64, int(sz[1]))
+                    self._stream_width = self._logical_width
+                    self._stream_height = self._logical_height
 
-            # 5. OpenPipeWireRemote -> Unix FD
+            # 5. OpenPipeWireRemote -> duplicate Unix FD so GC of fd_list cannot close it!
             try:
                 res_var, fd_list = self._bus.call_with_unix_fd_list_sync(
                     PORTAL_BUS_NAME,
@@ -320,13 +352,19 @@ class WaylandPortalSession:
                     None,
                 )
                 fd_idx = int(res_var.unpack()[0])
-                self._pw_fd = int(fd_list.get(fd_idx))
+                raw_fd = int(fd_list.get(fd_idx))
+                self._pw_fd = os.dup(raw_fd)
             except Exception as e:
                 self._last_error = f"OpenPipeWireRemote failed: {e}"
+                print(f"[WaylandPortal] {self._last_error}", flush=True)
                 return False
 
             self._ready = True
             self._last_error = ""
+            print(
+                f"[WaylandPortal] Session ready! node_id={self._node_id} size={self._logical_width}x{self._logical_height} can_input={self._can_input}",
+                flush=True,
+            )
             return True
 
     def _ensure_screencast_only(self, restore_token: str, timeout_s: float) -> bool:
@@ -336,42 +374,92 @@ class WaylandPortalSession:
     # ------------------------------------------------------------------
     # GStreamer PipeWire Frame Pipeline
     # ------------------------------------------------------------------
-    def start_capture_pipeline(self) -> bool:
-        if not self.ready:
-            return False
-        if self._pipeline is not None:
-            self._pipeline.set_state(self._Gst.State.PLAYING)
-            return True
-
+    def _build_pipeline(self, use_gl: bool = False) -> bool:
         Gst = self._Gst
-        pipe_desc = (
-            f"pipewiresrc fd={self._pw_fd} path={self._node_id} do-timestamp=true keepalive-time=1000 ! "
-            f"videoconvert ! video/x-raw,format=RGB ! "
-            f"appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false"
-        )
+        dup_fd = os.dup(self._pw_fd)
+        if use_gl:
+            pipe_desc = (
+                f"pipewiresrc fd={dup_fd} path={self._node_id} do-timestamp=true keepalive-time=1000 ! "
+                f"glupload ! glcolorconvert ! gldownload ! video/x-raw,format=BGRx ! "
+                f"appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false"
+            )
+        else:
+            pipe_desc = (
+                f"pipewiresrc fd={dup_fd} path={self._node_id} do-timestamp=true keepalive-time=1000 ! "
+                f"video/x-raw ! videoconvert ! video/x-raw,format=BGRx ! "
+                f"appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false"
+            )
         try:
+            print(f"[WaylandPortal] Launching GStreamer pipeline (gl={use_gl}, node={self._node_id}, fd={dup_fd})...", flush=True)
             pipeline = Gst.parse_launch(pipe_desc)
             sink = pipeline.get_by_name("sink")
             sink.connect("new-sample", self._on_new_sample)
-            pipeline.set_state(Gst.State.PLAYING)
+
+            bus = pipeline.get_bus()
+            bus.add_signal_watch()
+
+            def _on_bus_err(_bus, msg):
+                err, dbg = msg.parse_error()
+                print(f"[WaylandPortal] GStreamer ERROR (gl={use_gl}): {err} | {dbg}", flush=True)
+                if not use_gl and self._pipeline is pipeline:
+                    try:
+                        pipeline.set_state(Gst.State.NULL)
+                    except Exception:
+                        pass
+                    self._pipeline = None
+                    self._appsink = None
+                    self._build_pipeline(use_gl=True)
+
+            def _on_bus_warn(_bus, msg):
+                warn, dbg = msg.parse_warning()
+                print(f"[WaylandPortal] GStreamer WARN: {warn} | {dbg}", flush=True)
+
+            bus.connect("message::error", _on_bus_err)
+            bus.connect("message::warning", _on_bus_warn)
+
+            ret = pipeline.set_state(Gst.State.PLAYING)
+            if ret == Gst.StateChangeReturn.FAILURE:
+                print(f"[WaylandPortal] Pipeline set_state(PLAYING) FAILED (gl={use_gl})", flush=True)
+                pipeline.set_state(Gst.State.NULL)
+                return False
+
             self._pipeline = pipeline
             self._appsink = sink
             return True
         except Exception as e:
             self._last_error = f"GStreamer pipeline failed: {e}"
-            return False
-
-    def pause_capture_pipeline(self) -> None:
-        if self._pipeline is not None and self._Gst is not None:
+            print(f"[WaylandPortal] {self._last_error}", flush=True)
             try:
-                self._pipeline.set_state(self._Gst.State.PAUSED)
+                os.close(dup_fd)
             except Exception:
                 pass
+            return False
+
+    def start_capture_pipeline(self) -> bool:
+        if not self.ready:
+            return False
+        self._capturing = True
+        with self._frame_lock:
+            if self._cached_frame is not None and self._latest_frame is None:
+                self._latest_frame = self._cached_frame
+                self._frame_event.set()
+        if self._pipeline is not None:
+            return True
+        if self._build_pipeline(use_gl=False):
+            return True
+        return self._build_pipeline(use_gl=True)
+
+    def pause_capture_pipeline(self) -> None:
+        # Never put pipewiresrc into PAUSED (breaks PipeWire portal streams);
+        # simply drop incoming callbacks at 0% copy overhead while keeping stream warm!
+        self._capturing = False
 
     def _on_new_sample(self, sink: Any) -> Any:
         Gst = self._Gst
         sample = sink.emit("pull-sample")
         if sample is None:
+            return Gst.FlowReturn.OK
+        if not self._capturing:
             return Gst.FlowReturn.OK
         caps = sample.get_caps()
         buf = sample.get_buffer()
@@ -392,8 +480,12 @@ class WaylandPortalSession:
 
         self._stream_width = w
         self._stream_height = h
+        if not self._first_frame_logged:
+            self._first_frame_logged = True
+            print(f"[WaylandPortal] First live frame received: {w}x{h} ({len(raw)} bytes)", flush=True)
         with self._frame_lock:
             self._latest_frame = (raw, w, h)
+            self._cached_frame = (raw, w, h)
         self._frame_event.set()
         return Gst.FlowReturn.OK
 
@@ -432,8 +524,10 @@ class WaylandPortalSession:
     def move_pointer_abs(self, nx: float, ny: float) -> None:
         if not self.can_input:
             return
-        x = max(0.0, min(1.0, float(nx))) * float(max(1, self._stream_width))
-        y = max(0.0, min(1.0, float(ny))) * float(max(1, self._stream_height))
+        w = self._logical_width if self._logical_width > 0 else self._stream_width
+        h = self._logical_height if self._logical_height > 0 else self._stream_height
+        x = max(0.0, min(1.0, float(nx))) * float(max(1, w))
+        y = max(0.0, min(1.0, float(ny))) * float(max(1, h))
         self._call_rd(
             "NotifyPointerMotionAbsolute",
             self._GLib.Variant("(oa{sv}udd)", (self._session_handle, {}, self._node_id, x, y)),

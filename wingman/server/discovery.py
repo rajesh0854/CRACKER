@@ -18,6 +18,7 @@ class ServiceBroadcaster:
 
     def _register_blocking(self, port: int):
         try:
+            self.config = load_config()
             local_ip = get_local_ip()
             ip_bytes = socket.inet_aton(local_ip)
             

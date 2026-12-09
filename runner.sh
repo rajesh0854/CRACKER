@@ -251,6 +251,7 @@ cmd_restart() {
 }
 
 show_menu() {
+    trap 'echo ""; cmd_stop; exit 0' INT TERM
     while true; do
         echo ""
         echo "=================================================="
@@ -261,19 +262,32 @@ show_menu() {
         echo "  3. Stop"
         echo "  4. Status"
         echo "  5. Restart"
+        echo "  6. Run in Background (keep running & exit menu)"
         echo "  0. Help (Required Tools & Usage)"
-        echo "  q. Quit Menu"
+        echo "  q. Quit (stop services & exit)"
         echo "=================================================="
-        printf "Select option [0-5, q]: "
-        read -r choice
+        printf "Select option [0-6, q]: "
+        read -r choice || { cmd_stop; exit 0; }
         case "$choice" in
             1) cmd_setup ;;
             2) cmd_start ;;
             3) cmd_stop ;;
             4) cmd_status ;;
             5) cmd_restart ;;
+            6)
+                if ! pid_alive "$OVERLAY_PID_FILE" && ! pid_alive "$SCREEN_PID_FILE"; then
+                    cmd_start
+                fi
+                echo "✅ Runner will continue running in the background. Exiting menu."
+                trap - INT TERM
+                exit 0
+                ;;
             0) cmd_help ;;
-            q|Q) exit 0 ;;
+            q|Q)
+                cmd_stop
+                trap - INT TERM
+                exit 0
+                ;;
             *) echo "Invalid option: $choice" ;;
         esac
     done

@@ -219,6 +219,15 @@ def register_session_http(host: str, use_ssl: bool, runner_id: str) -> Tuple[Opt
 # ==============================================================================
 # X11 / XFixes Click-Through Helper (zero python3-gi-cairo dependency)
 # ==============================================================================
+class _XRectangle(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_short),
+        ("y", ctypes.c_short),
+        ("width", ctypes.c_ushort),
+        ("height", ctypes.c_ushort),
+    ]
+
+
 class XFixesClickThrough:
     SHAPE_INPUT = 2
 
@@ -246,7 +255,13 @@ class XFixesClickThrough:
     def available(self) -> bool:
         return self._x11 is not None and self._xfixes is not None
 
-    def set_click_through(self, gdk_window: Any, enabled: bool) -> bool:
+    def set_click_through(
+        self,
+        gdk_window: Any,
+        enabled: bool,
+        keep_top_height: int = 0,
+        win_width: int = 0,
+    ) -> bool:
         if not self.available or gdk_window is None:
             return False
         if not hasattr(gdk_window, "get_xid"):
@@ -260,7 +275,12 @@ class XFixesClickThrough:
                 return False
             try:
                 if enabled:
-                    region = self._xfixes.XFixesCreateRegion(dpy, None, 0)
+                    if keep_top_height > 0 and win_width > 0:
+                        # Keep top header bar mouse-accessible for dragging & buttons; body below is click-through
+                        rect = _XRectangle(0, 0, int(win_width), int(keep_top_height))
+                        region = self._xfixes.XFixesCreateRegion(dpy, ctypes.byref(rect), 1)
+                    else:
+                        region = self._xfixes.XFixesCreateRegion(dpy, None, 0)
                     self._xfixes.XFixesSetWindowShapeRegion(dpy, xid, self.SHAPE_INPUT, 0, 0, region)
                     self._xfixes.XFixesDestroyRegion(dpy, region)
                 else:
@@ -521,6 +541,7 @@ class RunnerCore:
             self._loop.close()
 
     async def _ws_loop(self) -> None:
+        fail_count = 0
         while not self._stop_event.is_set():
             scheme = "wss" if self.use_ssl else "ws"
             ws_url = f"{scheme}://{self.server_host}/ws/{self.session_code}/overlay?name=Runner&os=ubuntu"
@@ -531,6 +552,7 @@ class RunnerCore:
                     self._ws = ws
                     self._has_connected = True
                     self._toggled_ssl = False
+                    fail_count = 0
                     ping_task = asyncio.create_task(self._keepalive_ping(ws))
                     try:
                         async for raw_msg in ws:
@@ -542,10 +564,22 @@ class RunnerCore:
                         self._ws = None
             except Exception as e:
                 self._log(f"[Overlay WS Disconnected] {e}")
+                fail_count += 1
                 if not self._has_connected and not self._toggled_ssl:
                     self._toggled_ssl = True
                     self.use_ssl = not self.use_ssl
                     await asyncio.sleep(1.0)
+                    continue
+                if not self.explicit_host and fail_count >= 2:
+                    fail_count = 0
+                    self.server_host = ""
+                    try:
+                        if CACHE_PATH.exists():
+                            CACHE_PATH.unlink()
+                    except Exception:
+                        pass
+                    if not self._resolve_hub_and_code():
+                        break
                     continue
                 await asyncio.sleep(2.5)
 
@@ -707,6 +741,7 @@ class UbuntuStealthOverlay:
         self.win.set_size_request(660, 160)
         self.win.move(x, y)
         self.win.connect("destroy", lambda *_: self.quit())
+        self.win.connect("configure-event", self._on_window_configure)
 
         self.root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.root_box.get_style_context().add_class("cracker-root")
@@ -1045,6 +1080,22 @@ class UbuntuStealthOverlay:
             else:
                 self.mic_btn.set_label("NO AUD")
 
+    def _apply_ghost_input_shape(self) -> None:
+        if not self.click_through:
+            self._xfixes.set_click_through(self.win.get_window(), False)
+            return
+        win_w, _ = self.win.get_size()
+        if self.headerless:
+            self._xfixes.set_click_through(self.win.get_window(), True, keep_top_height=0, win_width=0)
+        else:
+            hdr_h = max(38, self.header_eb.get_allocated_height() + 10)
+            self._xfixes.set_click_through(self.win.get_window(), True, keep_top_height=hdr_h, win_width=max(200, win_w))
+
+    def _on_window_configure(self, _widget: Any, _event: Any) -> bool:
+        if self.click_through:
+            self._apply_ghost_input_shape()
+        return False
+
     def toggle_ghost(self) -> None:
         self.click_through = not self.click_through
         ctx = self.ghost_btn.get_style_context()
@@ -1053,12 +1104,11 @@ class UbuntuStealthOverlay:
             self.ghost_btn.set_label("Ghost ON")
             ctx.add_class("ghost-on")
             root_ctx.add_class("ghost-bg")
-            self._xfixes.set_click_through(self.win.get_window(), True)
         else:
             self.ghost_btn.set_label("Ghost")
             ctx.remove_class("ghost-on")
             root_ctx.remove_class("ghost-bg")
-            self._xfixes.set_click_through(self.win.get_window(), False)
+        self._apply_ghost_input_shape()
 
     def toggle_headerless(self) -> None:
         self.headerless = not self.headerless
@@ -1068,6 +1118,8 @@ class UbuntuStealthOverlay:
         else:
             self.header_eb.show_all()
             self.bottom_row.show_all()
+        if self.click_through:
+            self._apply_ghost_input_shape()
 
     def scroll_by(self, delta: float) -> None:
         adj = self.scrolled.get_vadjustment()
@@ -1092,7 +1144,7 @@ class UbuntuStealthOverlay:
                 self.bottom_row.hide()
             self.win.set_keep_above(True)
             if self.click_through:
-                self._xfixes.set_click_through(self.win.get_window(), True)
+                self._apply_ghost_input_shape()
             self.is_visible = True
 
     def _update_presence_label(self) -> None:

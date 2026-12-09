@@ -567,6 +567,7 @@ class StealthScreenAgent:
                 break
 
     async def _ws_loop(self) -> None:
+        fail_count = 0
         while not self._stop_event.is_set():
             scheme = "wss" if self.use_ssl else "ws"
             ws_url = f"{scheme}://{self.server_host}/ws/screen/{self.session_code}/screen_agent?name=Ubuntu+Runner&os=ubuntu"
@@ -582,6 +583,7 @@ class StealthScreenAgent:
                     self._ws = ws
                     self._has_connected = True
                     self._toggled_ssl = False
+                    fail_count = 0
                     self._frame_wakeup = asyncio.Event()
 
                     # Announce displays, codecs, and control capabilities (Armed Standby)
@@ -626,10 +628,22 @@ class StealthScreenAgent:
                 if self._stop_event.is_set():
                     break
                 self._log(f"[ScreenWS Disconnected] {e}")
+                fail_count += 1
                 if not self._has_connected and not self._toggled_ssl:
                     self._toggled_ssl = True
                     self.use_ssl = not self.use_ssl
                     await asyncio.sleep(1.0)
+                    continue
+                if not self.explicit_host and fail_count >= 2:
+                    fail_count = 0
+                    self.server_host = ""
+                    try:
+                        if CACHE_PATH.exists():
+                            CACHE_PATH.unlink()
+                    except Exception:
+                        pass
+                    if not self._resolve_hub_and_code():
+                        break
                     continue
                 await asyncio.sleep(2.5)
 
@@ -780,7 +794,7 @@ def main() -> None:
         view_only=args.view_only,
         local_priority=not args.no_local_priority,
         no_cache=args.no_cache,
-        quiet=(args.quiet or not args.verbose),
+        quiet=args.quiet,
         standalone=args.standalone,
         parent_pid=args.parent_pid,
     )

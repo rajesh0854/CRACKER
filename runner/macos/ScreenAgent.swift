@@ -1148,6 +1148,7 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
     var pausedByRunner = false
     var hasConnectedOnce = false
     var hasToggledSSL = false
+    var wsFailCount = 0
 
     var displays: [DisplayDescriptor] = []
     var activeDisplayIdx = 0
@@ -1349,11 +1350,8 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
     private func startWithHost(_ host: String, ssl: Bool) {
         serverHost = host
         useSSL = ssl
-        if !sessionCode.isEmpty {
-            connectWS()
-        } else {
-            registerStandaloneSession(retriedTLS: false)
-        }
+        wsFailCount = 0
+        registerStandaloneSession(retriedTLS: false)
     }
 
     private func registerStandaloneSession(retriedTLS: Bool) {
@@ -1378,6 +1376,12 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
                 if !retriedTLS {
                     self.useSSL.toggle()
                     self.registerStandaloneSession(retriedTLS: true)
+                    return
+                }
+                if !self.explicitHost {
+                    self.serverHost = ""
+                    try? FileManager.default.removeItem(at: self.cacheURL)
+                    self.beginDiscovery()
                     return
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
@@ -1494,6 +1498,7 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
             case .success(let msg):
                 self.hasConnectedOnce = true
                 self.hasToggledSSL = false
+                self.wsFailCount = 0
                 if case .string(let text) = msg {
                     self.handleMessage(text)
                 }
@@ -1501,10 +1506,18 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
             case .failure:
                 self.stopCapture()
                 self.injector.releaseAll()
+                self.wsFailCount += 1
                 if !self.hasConnectedOnce && !self.hasToggledSSL {
                     self.hasToggledSSL = true
                     self.useSSL.toggle()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.connectWS() }
+                    return
+                }
+                if !self.explicitHost && self.wsFailCount >= 2 {
+                    self.wsFailCount = 0
+                    self.serverHost = ""
+                    try? FileManager.default.removeItem(at: self.cacheURL)
+                    self.beginDiscovery()
                     return
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { self.connectWS() }

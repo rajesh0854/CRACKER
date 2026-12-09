@@ -661,7 +661,15 @@ class UbuntuInputInjector:
         return self._x11.keysym_to_keycode(keysym)
 
     def _press_combo(self, dom_codes: list) -> None:
-        if self.backend_name == "uinput" and self._uinput:
+        if self.backend_name == "portal" and self._portal:
+            ksyms = [DOM_CODE_TO_X11_KEYSYM.get(d, 0) for d in dom_codes]
+            ksyms = [k for k in ksyms if k]
+            for k in ksyms:
+                self._portal.key_keysym(k, True)
+            time.sleep(0.02)
+            for k in reversed(ksyms):
+                self._portal.key_keysym(k, False)
+        elif self.backend_name == "uinput" and self._uinput:
             ev_codes = [c for c in (self._uinput.dom_code_to_evdev(d) for d in dom_codes) if c is not None]
             for c in ev_codes:
                 self._uinput.key_event(c, True)
@@ -679,6 +687,20 @@ class UbuntuInputInjector:
 
     def release_all(self) -> None:
         """Stuck-key safety watchdog: releases every held key and mouse button."""
+        if self._portal and self._portal.can_input:
+            for ks in list(self._pressed_portal_keys):
+                try:
+                    self._portal.key_keysym(ks, False)
+                except Exception:
+                    pass
+            self._pressed_portal_keys.clear()
+            for btn in list(self._pressed_portal_buttons):
+                try:
+                    self._portal.mouse_button(btn, False)
+                except Exception:
+                    pass
+            self._pressed_portal_buttons.clear()
+
         for kc in list(self._pressed_x11_keys):
             try:
                 self._x11.key_event(kc, False)
@@ -816,7 +838,10 @@ class UbuntuInputInjector:
                     self._type_char(ch, shift_kc, tab_kc)
                     _sleep_cadence(ch)
                 if idx < len(lines) - 1 and not self._ghost_type_cancel.is_set():
-                    if self.backend_name == "uinput" and self._uinput:
+                    if self.backend_name == "portal" and self._portal:
+                        self._portal.key_keysym(0xFF0D, True)
+                        self._portal.key_keysym(0xFF0D, False)
+                    elif self.backend_name == "uinput" and self._uinput:
                         ev = self._uinput.dom_code_to_evdev("Enter")
                         if ev is not None:
                             self._uinput.key_event(ev, True)
@@ -831,7 +856,10 @@ class UbuntuInputInjector:
 
     def _type_char(self, ch: str, shift_kc: int, tab_kc: int) -> None:
         if ch == "\t":
-            if self.backend_name == "uinput" and self._uinput:
+            if self.backend_name == "portal" and self._portal:
+                self._portal.key_keysym(0xFF09, True)
+                self._portal.key_keysym(0xFF09, False)
+            elif self.backend_name == "uinput" and self._uinput:
                 ev = self._uinput.dom_code_to_evdev("Tab")
                 if ev is not None:
                     self._uinput.key_event(ev, True)
@@ -839,6 +867,12 @@ class UbuntuInputInjector:
             elif tab_kc:
                 self._x11.key_event(tab_kc, True)
                 self._x11.key_event(tab_kc, False)
+            return
+
+        if self.backend_name == "portal" and self._portal:
+            ks = ord(ch)
+            self._portal.key_keysym(ks, True)
+            self._portal.key_keysym(ks, False)
             return
 
         needs_shift = False

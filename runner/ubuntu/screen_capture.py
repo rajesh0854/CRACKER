@@ -304,6 +304,23 @@ class UbuntuScreenCapture:
         roi: Optional[Dict[str, float]] = None,
     ) -> None:
         with self._lock:
+            use_wayland = (
+                self.wayland_portal is not None
+                and (
+                    os.environ.get("XDG_SESSION_TYPE", "").strip().lower() == "wayland"
+                    or bool(os.environ.get("WAYLAND_DISPLAY", "").strip())
+                    or not os.environ.get("DISPLAY")
+                )
+            )
+            # If Wayland portal loop is already running, just update preset/ROI in-place
+            if use_wayland and self._running and self._thread is not None and self._thread.is_alive():
+                self._codec = codec.lower() if codec else "jpeg"
+                self._preset = preset if preset in PRESETS else "smooth"
+                self._roi = roi
+                self._force_keyframe_event.set()
+                self._activity_wake_event.set()
+                return
+
             self.stop_locked()
             self.displays = enumerate_displays()
             self._codec = codec.lower() if codec else "jpeg"
@@ -314,14 +331,6 @@ class UbuntuScreenCapture:
             self._force_keyframe_event.clear()
             self._running = True
 
-            use_wayland = (
-                self.wayland_portal is not None
-                and (
-                    os.environ.get("XDG_SESSION_TYPE", "").strip().lower() == "wayland"
-                    or bool(os.environ.get("WAYLAND_DISPLAY", "").strip())
-                    or not os.environ.get("DISPLAY")
-                )
-            )
             if use_wayland:
                 target = self._run_wayland_portal_loop
             elif self._codec == "h264" and "h264" in self.supported_codecs() and not PRESETS[self._preset].get("grayscale"):
@@ -596,6 +605,8 @@ class UbuntuScreenCapture:
             pkt = pack_frame(CODEC_TILE_BATCH, flags, self._display_idx, w, h, self._seq, ts_ms, bytes(batch))
 
         self.on_frame(pkt)
+        if self._seq == 1:
+            print(f"[ScreenCapture] First frame sent: {w}x{h}, {len(pkt)} bytes, preset={self._preset}", flush=True)
 
         now = time.time()
         stat_state["frames"] += 1
@@ -653,8 +664,9 @@ class UbuntuScreenCapture:
                 sample = portal.pull_frame(timeout_s=min(0.15, frame_interval))
                 if sample is None:
                     continue
-                rgb_bytes, w, h = sample
-                img = Image.frombuffer("RGB", (w, h), rgb_bytes, "raw", "RGB", 0, 1)
+                raw_bytes, w, h = sample
+                stride = max(w * 4, len(raw_bytes) // max(1, h))
+                img = Image.frombuffer("RGB", (w, h), raw_bytes, "raw", "BGRX", stride, 1)
                 if self._roi:
                     rx = max(0, int(round(self._roi["nx"] * w)))
                     ry = max(0, int(round(self._roi["ny"] * h)))
