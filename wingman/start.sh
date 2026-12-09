@@ -66,7 +66,7 @@ fi
 
 if [ "$ENABLE_TUNNEL" -eq 0 ]; then
     echo "Starting Wingman Hub Server..."
-    exec "$PYTHON_BIN" -m server.main "${SERVER_ARGS[@]}"
+    exec "$PYTHON_BIN" -m server.main ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"}
 fi
 
 # Tunnel mode: run Wingman Hub in background and expose via Cloudflare / localtunnel in one managed lifecycle
@@ -85,7 +85,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "Starting Wingman Hub Server on port $PORT..."
-"$PYTHON_BIN" -m server.main "${SERVER_ARGS[@]}" &
+"$PYTHON_BIN" -m server.main ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"} &
 SERVER_PID=$!
 
 # Wait until port 8420 is ready
