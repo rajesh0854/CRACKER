@@ -28,7 +28,7 @@ class DeepgramConfig(BaseModel):
 class ServerConfig(BaseModel):
     host: str = "0.0.0.0"
     port: int = 8420
-    ssl_enabled: bool = False
+    ssl_enabled: bool = True
     cors_origins: List[str] = Field(default_factory=lambda: ["*"])
 
 class DiscoveryConfig(BaseModel):
@@ -72,7 +72,9 @@ def load_config(force_reload: bool = False) -> AppConfig:
     global _CONFIG
     import sys
     if _CONFIG is not None and not force_reload:
-        if "--ssl" in sys.argv:
+        if "--no-ssl" in sys.argv:
+            _CONFIG.server.ssl_enabled = False
+        elif "--ssl" in sys.argv:
             _CONFIG.server.ssl_enabled = True
         return _CONFIG
 
@@ -82,13 +84,17 @@ def load_config(force_reload: bool = False) -> AppConfig:
             with open(config_path, "r", encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
                 _CONFIG = AppConfig(**data)
-                if "--ssl" in sys.argv:
+                if "--no-ssl" in sys.argv:
+                    _CONFIG.server.ssl_enabled = False
+                elif "--ssl" in sys.argv:
                     _CONFIG.server.ssl_enabled = True
                 return _CONFIG
         except Exception as e:
             print(f"[Config] Error loading {config_path}: {e}. Using default config.")
     
     _CONFIG = AppConfig()
-    if "--ssl" in sys.argv:
+    if "--no-ssl" in sys.argv:
+        _CONFIG.server.ssl_enabled = False
+    elif "--ssl" in sys.argv:
         _CONFIG.server.ssl_enabled = True
     return _CONFIG

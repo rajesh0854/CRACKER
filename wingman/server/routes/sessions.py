@@ -21,6 +21,7 @@ class CreateSessionRequest(BaseModel):
     protocol: Optional[str] = None
 
 class RegisterRunnerSessionRequest(BaseModel):
+    runner_id: Optional[str] = None
     runner_os: str = "unknown"
     runner_name: Optional[str] = None
     custom_code: Optional[str] = None
@@ -119,37 +120,44 @@ def verify_admin(req: AdminVerifyRequest):
 
 @router.post("/sessions/register")
 def register_runner_session(req: RegisterRunnerSessionRequest, request: Request):
-    """Zero-prompt registration endpoint for OS-native Runner overlays (macOS / Ubuntu)."""
+    """Zero-prompt deterministic registration endpoint for OS-native Runner overlays (macOS / Ubuntu)."""
     config = load_config(force_reload=True)
     local_ip = get_local_ip()
     port = config.server.port
     protocol = "https" if _is_ssl_request(request, req.protocol) else "http"
 
-    if req.custom_code and req.custom_code.strip():
-        code = req.custom_code.strip().upper()
+    raw_id = (req.runner_id or req.custom_code or "").strip()
+    if raw_id:
+        code = raw_id.upper()
     else:
         code = _generate_unique_code()
 
     clean_os = (req.runner_os or "unknown").strip().lower()
+    clean_name = (req.runner_name or f"Runner ({clean_os})").strip()
     session_id = str(uuid.uuid4())
     network_info = json.dumps({
         "ip": local_ip,
         "port": port,
         "protocol": protocol,
         "runner_os": clean_os,
+        "runner_name": clean_name,
     })
     db.record_session(session_id, code, network_info)
 
     room = hub.get_or_create_room(code)
     if clean_os and clean_os != "unknown":
         room.runner_os = clean_os
+    if clean_name:
+        room.runner_name = clean_name
 
     wingman_url = f"{protocol}://{local_ip}:{port}/wingman?session={code}"
 
     return {
         "session_id": session_id,
+        "runner_id": code,
         "session_code": code,
         "runner_os": clean_os,
+        "runner_name": clean_name,
         "ws_path": f"/ws/{code}/overlay",
         "wingman_url": wingman_url,
         "local_ip": local_ip,
@@ -159,15 +167,21 @@ def register_runner_session(req: RegisterRunnerSessionRequest, request: Request)
 
 @router.get("/sessions/active")
 def list_active_sessions():
-    """Returns active/waiting Runner sessions (overlay and/or screen agent) for the Wingman Connect screen."""
+    """Returns ONLY live, currently connected Runner sessions (overlay and/or screen agent) for 1-click Wingman connect."""
     all_codes = set(hub.rooms.keys()) | set(screen_hub.rooms.keys())
     sessions = []
     for code in all_codes:
         room = hub.rooms.get(code)
         sroom = screen_hub.rooms.get(code)
-        runner_connected = bool(room and (room.overlays or room.runners)) or bool(sroom and sroom.has_agent)
-        wingmen_count = len(room.wingmen) if room else 0
+        overlay_connected = bool(room and (room.overlays or room.runners))
         screen_available = bool(sroom and sroom.has_agent)
+        runner_connected = overlay_connected or screen_available
+
+        # Strict live-presence filter: never show disconnected/zombie sessions
+        if not runner_connected:
+            continue
+
+        wingmen_count = len(room.wingmen) if room else 0
         screen_streaming = bool(sroom and sroom.has_agent and sroom.streaming)
         screen_controlling = bool(sroom and sroom.controller_ws is not None)
         runner_os = (
@@ -175,11 +189,19 @@ def list_active_sessions():
             or (sroom.agent_info.get("os", "") if sroom else "")
             or "unknown"
         )
+        runner_name = (
+            (room.runner_name if room and getattr(room, "runner_name", "") else "")
+            or (sroom.agent_info.get("name", "") if sroom else "")
+            or f"Runner ({runner_os})"
+        )
         created_at = room.created_at if room else (sroom.created_at if sroom else 0)
         sessions.append({
+            "runner_id": code,
             "session_code": code,
+            "runner_name": runner_name,
             "runner_os": runner_os,
-            "runner_connected": runner_connected,
+            "overlay_connected": overlay_connected,
+            "runner_connected": True,
             "wingmen_count": wingmen_count,
             "participants_count": (len(room.participants) if room else 0),
             "screen_available": screen_available,
@@ -187,7 +209,7 @@ def list_active_sessions():
             "screen_controlling": screen_controlling,
             "created_at": created_at,
         })
-    sessions.sort(key=lambda s: (not s["runner_connected"], -s["created_at"]))
+    sessions.sort(key=lambda s: -s["created_at"])
     return {"sessions": sessions}
 
 @router.post("/sessions/create")

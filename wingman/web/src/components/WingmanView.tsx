@@ -743,11 +743,6 @@ export const WingmanView: React.FC<WingmanViewProps> = ({
             </span>
           </div>
 
-          <div className="bg-neutral-100 dark:bg-neutral-800 px-2.5 py-1 rounded-md text-xs font-mono font-bold text-neutral-700 dark:text-neutral-200 border border-neutral-200 dark:border-neutral-700 flex items-center gap-1.5">
-            <span className="text-neutral-400">CODE:</span>
-            <span className="text-emerald-600 dark:text-emerald-400">{sessionCode}</span>
-          </div>
-
           <div className="hidden md:flex items-center gap-1.5 text-xs bg-neutral-100 dark:bg-neutral-800 px-2.5 py-1 rounded-md border border-neutral-200 dark:border-neutral-700">
             <Users className="w-3.5 h-3.5 text-neutral-500" />
             {runnerOnline ? (

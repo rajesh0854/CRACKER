@@ -16,7 +16,9 @@ from server.routes.ai_chat import router as ai_router
 from server.utils.network import get_local_ip
 
 config = load_config()
-if "--ssl" in sys.argv:
+if "--no-ssl" in sys.argv:
+    config.server.ssl_enabled = False
+elif "--ssl" in sys.argv:
     config.server.ssl_enabled = True
 
 @asynccontextmanager
@@ -149,7 +151,7 @@ if __name__ == "__main__":
     import uvicorn
     import sys
     should_reload = "--reload" in sys.argv
-    use_ssl = "--ssl" in sys.argv or config.server.ssl_enabled
+    use_ssl = ("--no-ssl" not in sys.argv) and ("--ssl" in sys.argv or config.server.ssl_enabled)
 
     ssl_kwargs = {}
     if use_ssl:

@@ -77,11 +77,13 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
   const [cropDrag, setCropDrag] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const [snapFeedback, setSnapFeedback] = useState<string | null>(null);
 
-  // Coalesced 60Hz mouse move queue + pointer button state for Direct-Click dragging
+  // Coalesced 60Hz mouse move & wheel queues + pointer button state for Direct-Click dragging
   const pendingMoveRef = useRef<{ nx: number; ny: number } | null>(null);
   const lastSentMoveRef = useRef<{ nx: number; ny: number } | null>(null);
   const isPointerDownRef = useRef<boolean>(false);
   const rafMoveIdRef = useRef<number | null>(null);
+  const pendingWheelRef = useRef<{ dx: number; dy: number; nx?: number; ny?: number } | null>(null);
+  const rafWheelIdRef = useRef<number | null>(null);
 
   const {
     wsConnected,
@@ -171,6 +173,7 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
   useEffect(() => {
     return () => {
       if (rafMoveIdRef.current !== null) cancelAnimationFrame(rafMoveIdRef.current);
+      if (rafWheelIdRef.current !== null) cancelAnimationFrame(rafWheelIdRef.current);
     };
   }, []);
 
@@ -304,12 +307,24 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
     if (!isControlling || dragSelectMode !== 'none') return;
     e.preventDefault();
     const pt = getNormalizedCoords(e.clientX, e.clientY);
-    sendInput({
-      kind: 'wheel',
-      dx: e.deltaX,
-      dy: e.deltaY,
-      nx: pt?.nx,
-      ny: pt?.ny,
+    if (pendingWheelRef.current) {
+      pendingWheelRef.current.dx += e.deltaX;
+      pendingWheelRef.current.dy += e.deltaY;
+      if (pt) {
+        pendingWheelRef.current.nx = pt.nx;
+        pendingWheelRef.current.ny = pt.ny;
+      }
+    } else {
+      pendingWheelRef.current = { dx: e.deltaX, dy: e.deltaY, nx: pt?.nx, ny: pt?.ny };
+    }
+    if (rafWheelIdRef.current !== null) return;
+    rafWheelIdRef.current = requestAnimationFrame(() => {
+      rafWheelIdRef.current = null;
+      const w = pendingWheelRef.current;
+      pendingWheelRef.current = null;
+      if (w && isControlling) {
+        sendInput({ kind: 'wheel', dx: w.dx, dy: w.dy, nx: w.nx, ny: w.ny });
+      }
     });
   };
 
@@ -372,7 +387,8 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
   };
 
   const displays = status?.displays || [];
-  const activePreset = (status?.active_preset as ScreenQualityPreset) || 'crisp';
+  const rawPreset = (status?.active_preset as string) || 'smooth';
+  const activePreset = (rawPreset === 'low_bw' ? 'bw' : rawPreset) as ScreenQualityPreset;
   const agentOnline = Boolean(status?.available);
   const canControl = Boolean(status?.can_control);
   const pausedByRunner = Boolean(status?.paused_by_runner);
@@ -488,9 +504,9 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
                 className="bg-transparent text-[11px] font-mono text-neutral-200 focus:outline-none cursor-pointer"
                 title="Stream Quality Preset"
               >
-                <option value="crisp" className="bg-neutral-900">Crisp Code</option>
-                <option value="smooth" className="bg-neutral-900">Smooth 30fps</option>
-                <option value="low_bw" className="bg-neutral-900">Low BW</option>
+                <option value="smooth" className="bg-neutral-900">Smooth 25fps</option>
+                <option value="bw" className="bg-neutral-900">B&amp;W Fast (25fps)</option>
+                <option value="crisp" className="bg-neutral-900">Crisp Code (HD)</option>
               </select>
             </div>
           )}
@@ -872,8 +888,7 @@ export const RemoteScreenPane: React.FC<RemoteScreenPaneProps> = ({
                   Waiting for Runner Stealth Screen Agent
                 </div>
                 <p className="text-xs font-mono text-neutral-400 max-w-md">
-                  Launch <code className="text-emerald-400">./runner/ubuntu/start.sh</code> or{' '}
-                  <code className="text-emerald-400">./runner/macos/start.sh</code> on the Runner machine (starts Overlay + Screen Agent together for session <span className="text-emerald-400 font-bold">{sessionCode}</span>).
+                  Launch <code className="text-emerald-400">./runner.sh</code> on the Ubuntu or macOS Runner machine (starts Overlay + Screen Agent with SSL enabled by default).
                 </p>
               </>
             ) : pausedByRunner ? (

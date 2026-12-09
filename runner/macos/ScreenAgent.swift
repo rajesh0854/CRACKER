@@ -81,15 +81,16 @@ struct StreamPreset {
     let fps: Int
     let bitrateBps: Int
     let jpegQuality: CGFloat
+    let grayscale: Bool
 
     static func forName(_ name: String) -> StreamPreset {
         switch name.lowercased() {
-        case "smooth":
-            return StreamPreset(maxWidth: 1280, fallbackMaxWidth: 1280, fps: 30, bitrateBps: 2_200_000, jpegQuality: 0.70)
-        case "low_bw":
-            return StreamPreset(maxWidth: 1280, fallbackMaxWidth: 1152, fps: 12, bitrateBps: 850_000, jpegQuality: 0.56)
-        default:
-            return StreamPreset(maxWidth: 1920, fallbackMaxWidth: 1440, fps: 24, bitrateBps: 3_200_000, jpegQuality: 0.76)
+        case "bw", "low_bw":
+            return StreamPreset(maxWidth: 1366, fallbackMaxWidth: 1366, fps: 25, bitrateBps: 950_000, jpegQuality: 0.62, grayscale: true)
+        case "crisp":
+            return StreamPreset(maxWidth: 1920, fallbackMaxWidth: 1440, fps: 20, bitrateBps: 3_000_000, jpegQuality: 0.78, grayscale: false)
+        default: // "smooth"
+            return StreamPreset(maxWidth: 1280, fallbackMaxWidth: 1280, fps: 25, bitrateBps: 2_000_000, jpegQuality: 0.66, grayscale: false)
         }
     }
 }
@@ -253,12 +254,13 @@ class MacInputInjector {
             yieldActive = false
             onLocalYield(false)
         }
-        if let last = lastInjectedPoint, (now - lastInjectedTs) < 2.0,
+        let dt = now - lastInjectedTs
+        if let last = lastInjectedPoint, dt > 0.18 && dt < 2.0,
            let cur = CGEvent(source: nil)?.location {
             let dx = abs(cur.x - last.x)
             let dy = abs(cur.y - last.y)
-            if dx > 42 || dy > 42 {
-                yieldUntil = now + 1.5
+            if dx > 60 || dy > 60 {
+                yieldUntil = now + 0.35
                 yieldActive = true
                 lastInjectedPoint = nil
                 onLocalYield(true)
@@ -957,14 +959,17 @@ class MacScreenCaptureEngine: NSObject, SCStreamOutput {
         forceNextFullFrame = false
         lastFrameSentTs = now
 
-        if activeCodec == "h264", let enc = h264Encoder {
+        if activeCodec == "h264" && !activePreset.grayscale, let enc = h264Encoder {
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             enc.encode(pixelBuffer: pixelBuffer, pts: pts)
             return
         }
 
-        // Dirty-Tile Delta JPEG vs Full JPEG fallback
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        // Dirty-Tile Delta JPEG vs Full JPEG fallback (with optional true B&W monochrome filter)
+        var ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        if activePreset.grayscale {
+            ciImage = ciImage.applyingFilter("CIPhotoEffectMono")
+        }
         guard let cgImage = ciContext.createCGImage(ciImage, from: CGRect(x: 0, y: 0, width: width, height: height)) else { return }
         seq &+= 1
         let tsMs = UInt32(UInt64(now * 1000) & 0xFFFFFFFF)
@@ -1133,7 +1138,7 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
     var serverHost = ""
     var sessionCode = ""
     var explicitHost = false
-    var useSSL = false
+    var useSSL = true
     var viewOnly = false
     var standalone = false
     var quietMode = true
@@ -1180,8 +1185,10 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
         for i in 0..<args.count {
-            if args[i] == "--session" && i + 1 < args.count {
+            if (args[i] == "--session" || args[i] == "--runner-id") && i + 1 < args.count {
                 sessionCode = args[i + 1].uppercased()
+            } else if args[i] == "--no-ssl" {
+                useSSL = false
             } else if args[i] == "--host" && i + 1 < args.count {
                 let parsed = parseHost(args[i + 1])
                 serverHost = parsed.host
@@ -1264,14 +1271,12 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
         log("    Hotkeys: Ctrl+Opt+Shift+S (Pause) | K (Revoke Control) | Q (Quit)")
         log("==================================================")
 
-        // Try auto-attaching to local Stealth Overlay session
-        if !standalone && sessionCode.isEmpty, let active = loadActiveOverlaySession() {
-            sessionCode = active.code
-            if serverHost.isEmpty && !active.host.isEmpty {
-                serverHost = active.host
-                useSSL = active.ssl
-            }
-            log("[ScreenAgent] Auto-attached to Stealth Overlay session: \(sessionCode)")
+        // Deterministic per-machine runner_id if not explicitly passed
+        if sessionCode.isEmpty {
+            let rawHost = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+            let cleanHost = rawHost.uppercased().replacingOccurrences(of: "[^A-Z0-9]+", with: "-", options: .regularExpression).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            let prefix = cleanHost.isEmpty ? "MAC" : String(cleanHost.prefix(16))
+            sessionCode = "MACOS-\(prefix)-\(getuid())"
         }
 
         if !serverHost.isEmpty {
@@ -1359,8 +1364,9 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 5.0
         let body: [String: Any] = [
+            "runner_id": sessionCode,
             "runner_os": "macos",
-            "runner_name": "Runner Screen (macOS)",
+            "runner_name": "\(Host.current().localizedName ?? "macOS") (macOS)",
             "protocol": scheme,
             "capabilities": viewOnly ? ["screen"] : ["screen", "control"],
         ]

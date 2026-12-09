@@ -13,8 +13,11 @@ CRACKER Standalone Stealth Screen Agent (Ubuntu / Linux)
 import argparse
 import asyncio
 import ctypes
+import hashlib
 import json
 import os
+import queue
+import re
 import signal
 import socket
 import ssl
@@ -30,6 +33,7 @@ from zeroconf import IPVersion, ServiceBrowser, ServiceListener, Zeroconf
 
 from input_inject import UbuntuInputInjector
 from screen_capture import CODEC_H264, CODEC_TILE_BATCH, UbuntuScreenCapture, enumerate_displays
+from wayland_portal import WaylandPortalSession, is_wayland_session
 
 RUNTIME_DIR = Path(f"/tmp/.sys-ui-{os.getuid()}")
 CACHE_PATH = RUNTIME_DIR / "host.json"
@@ -174,15 +178,33 @@ def discover_wingman_hub(timeout: float = 3.0) -> Optional[Tuple[str, bool]]:
                 pass
 
 
-def register_session_http(host: str, use_ssl: bool, can_control: bool) -> Tuple[Optional[str], bool]:
+def get_deterministic_runner_id() -> str:
+    """Computes a stable per-machine runner_id shared identically by Overlay & Screen Agent."""
+    host = re.sub(r"[^A-Za-z0-9]+", "-", socket.gethostname()).strip("-").upper()[:16] or "UBUNTU"
+    mid = ""
+    for p in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            if os.path.exists(p):
+                mid = Path(p).read_text(encoding="utf-8").strip()
+                if mid:
+                    break
+        except Exception:
+            pass
+    suffix = hashlib.sha256(f"{host}:{mid}:{os.getuid()}".encode("utf-8")).hexdigest()[:4].upper()
+    return f"UBUNTU-{host}-{suffix}"
+
+
+def register_session_http(host: str, use_ssl: bool, can_control: bool, runner_id: str) -> Tuple[Optional[str], bool]:
     attempts = [use_ssl, not use_ssl]
     caps = ["screen", "control"] if can_control else ["screen"]
+    friendly_name = f"{socket.gethostname()} (Ubuntu)"
     for idx, try_ssl in enumerate(attempts):
         scheme = "https" if try_ssl else "http"
         url = f"{scheme}://{host}/api/sessions/register"
         payload = json.dumps({
+            "runner_id": runner_id,
             "runner_os": "ubuntu",
-            "runner_name": "Runner Screen (Ubuntu)",
+            "runner_name": friendly_name,
             "protocol": scheme,
             "capabilities": caps,
         }).encode("utf-8")
@@ -197,7 +219,7 @@ def register_session_http(host: str, use_ssl: bool, can_control: bool) -> Tuple[
             with urllib.request.urlopen(req, timeout=5.0, context=ctx) as resp:
                 if 200 <= resp.status < 300:
                     data = json.loads(resp.read().decode("utf-8"))
-                    code = str(data.get("session_code", "")).strip().upper()
+                    code = str(data.get("runner_id") or data.get("session_code") or runner_id).strip().upper()
                     if code:
                         return code, try_ssl
         except Exception:
@@ -213,7 +235,7 @@ class StealthScreenAgent:
         self,
         host: str = "",
         session_code: str = "",
-        use_ssl: bool = False,
+        use_ssl: bool = True,
         view_only: bool = False,
         local_priority: bool = True,
         no_cache: bool = False,
@@ -223,7 +245,7 @@ class StealthScreenAgent:
     ):
         self.explicit_host = bool(host)
         self.server_host = host
-        self.session_code = session_code.upper() if session_code else ""
+        self.session_code = (session_code.strip().upper() if session_code else get_deterministic_runner_id())
         self.use_ssl = use_ssl
         self.view_only = view_only
         self.no_cache = no_cache
@@ -244,14 +266,51 @@ class StealthScreenAgent:
         self._pending_frame: Optional[bytes] = None
         self._frame_wakeup: Optional[asyncio.Event] = None
 
+        # Dedicated non-blocking input worker queue (with mouse_move coalescing)
+        self._input_queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(maxsize=256)
+        self._input_thread = threading.Thread(target=self._input_worker_loop, daemon=True)
+        self._input_thread.start()
+
+        self.wayland_portal: Optional[WaylandPortalSession] = WaylandPortalSession() if is_wayland_session() else None
         self.injector = UbuntuInputInjector(
             local_priority=local_priority,
             on_local_yield=self._on_local_yield,
+            wayland_portal=self.wayland_portal,
         )
         self.capture = UbuntuScreenCapture(
             on_frame=self._on_captured_frame,
             on_stats=self._on_capture_stats,
+            wayland_portal=self.wayland_portal,
         )
+
+    def _input_worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                item = self._input_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            # Coalesce consecutive mouse_move events so cursor jumps straight to latest coord
+            if item.get("kind") == "mouse_move":
+                while True:
+                    try:
+                        nxt = self._input_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        return
+                    if nxt.get("kind") == "mouse_move":
+                        item = nxt
+                    else:
+                        self.injector.handle_input(item, self.capture.current_display, roi=self.capture.active_roi)
+                        item = nxt
+                        break
+            try:
+                self.injector.handle_input(item, self.capture.current_display, roi=self.capture.active_roi)
+                self.capture.notify_input_activity()
+            except Exception:
+                pass
 
     @property
     def can_control(self) -> bool:
@@ -305,17 +364,7 @@ class StealthScreenAgent:
 
     def _resolve_hub_and_code(self) -> bool:
         while not self._stop_event.is_set():
-            # 1. Auto-attach to local active Stealth Overlay session if not standalone
-            if not self.standalone and not self.session_code:
-                active = load_active_overlay_session(self.no_cache)
-                if active:
-                    self.session_code = str(active["session_code"]).upper()
-                    if not self.server_host and active.get("host"):
-                        self.server_host = str(active["host"])
-                        self.use_ssl = bool(active.get("ssl", False))
-                    self._log(f"[ScreenAgent] Auto-attached to local Stealth Overlay session: {self.session_code}")
-
-            # 2. Discover Wingman Hub via mDNS or cache
+            # 1. Discover Wingman Hub via mDNS or cache
             if not self.server_host:
                 self._log("[ScreenAgent] Searching for Wingman Hub on WiFi...")
                 found = discover_wingman_hub(timeout=3.0)
@@ -330,33 +379,24 @@ class StealthScreenAgent:
                         time.sleep(1.5)
                         continue
 
-            # 3. Register standalone session code if still empty
-            if not self.session_code:
-                code, resolved_ssl = register_session_http(self.server_host, self.use_ssl, self.can_control)
-                if code:
-                    self.session_code = code
-                    self.use_ssl = resolved_ssl
-                    save_cached_host(self.server_host, self.use_ssl, self.no_cache)
-                    scheme = "https" if self.use_ssl else "http"
-                    self._log("==================================================")
-                    self._log(f" 🖥️  SCREEN AGENT REGISTERED | CODE: {self.session_code}")
-                    self._log(f"    Hub: {scheme}://{self.server_host}")
-                    self._log(f"    Input Backend: {self.injector.backend_name} | Control: {'ON' if self.can_control else 'VIEW-ONLY'}")
-                    self._log("==================================================")
-                    return True
-                else:
-                    if not self.explicit_host:
-                        self.server_host = ""
-                    time.sleep(2.5)
-                    continue
-            else:
+            # 2. Register deterministic runner_id (upserts single room for this machine)
+            code, resolved_ssl = register_session_http(self.server_host, self.use_ssl, self.can_control, self.session_code)
+            if code:
+                self.session_code = code
+                self.use_ssl = resolved_ssl
+                save_cached_host(self.server_host, self.use_ssl, self.no_cache)
                 scheme = "https" if self.use_ssl else "http"
                 self._log("==================================================")
-                self._log(f" 🖥️  SCREEN AGENT READY | SESSION CODE: {self.session_code}")
+                self._log(f" 🖥️  SCREEN AGENT READY | RUNNER: {self.session_code}")
                 self._log(f"    Hub: {scheme}://{self.server_host}")
                 self._log(f"    Input Backend: {self.injector.backend_name} | Control: {'ON' if self.can_control else 'VIEW-ONLY'}")
                 self._log("==================================================")
                 return True
+            else:
+                if not self.explicit_host:
+                    self.server_host = ""
+                time.sleep(2.5)
+                continue
         return False
 
     def _start_control_socket(self) -> None:
@@ -457,8 +497,14 @@ class StealthScreenAgent:
 
     def stop(self) -> None:
         self._stop_event.set()
+        try:
+            self._input_queue.put_nowait(None)
+        except Exception:
+            pass
         self.capture.stop()
         self.injector.close()
+        if self.wayland_portal is not None:
+            self.wayland_portal.close()
         if self._loop and self._ws is not None:
             try:
                 asyncio.run_coroutine_threadsafe(self._ws.close(), self._loop)
@@ -642,8 +688,10 @@ class StealthScreenAgent:
         elif msg_type == "input":
             if not self.can_control:
                 return
-            self.injector.handle_input(data, self.capture.current_display, roi=self.capture.active_roi)
-            self.capture.notify_input_activity()
+            try:
+                self._input_queue.put_nowait(data)
+            except queue.Full:
+                pass
 
         elif msg_type == "clipboard_set":
             if not self.can_control:
@@ -700,21 +748,23 @@ def run_headless_test(host: str, session_code: str, use_ssl: bool, timeout_sec: 
 def main() -> None:
     parser = argparse.ArgumentParser(description="CRACKER Standalone Ubuntu Stealth Screen Agent")
     parser.add_argument("--host", default="", help="Optional Wingman Hub host:port or URL")
-    parser.add_argument("--session", default="", help="Optional 4-digit session code to attach to")
-    parser.add_argument("--standalone", action="store_true", help="Always register a fresh session instead of auto-attaching to overlay")
+    parser.add_argument("--runner-id", dest="session", default="", help="Optional deterministic runner ID")
+    parser.add_argument("--session", dest="session", default="", help="Alias for --runner-id")
+    parser.add_argument("--standalone", action="store_true", help="Run screen agent standalone")
     parser.add_argument("--view-only", action="store_true", help="Stream screen only; disable all remote keyboard/mouse injection")
     parser.add_argument("--no-local-priority", action="store_true", help="Disable brief local mouse-movement yield guard")
     parser.add_argument("--quiet", action="store_true", help="Suppress stdout logs")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose stdout logs")
     parser.add_argument("--parent-pid", type=int, default=0, help="Auto-exit if parent overlay PID terminates")
     parser.add_argument("--no-cache", action="store_true", help="Do not read/write runtime host cache")
-    parser.add_argument("--ssl", action="store_true", help="Prefer HTTPS/WSS connection")
+    parser.add_argument("--ssl", action="store_true", default=True, help="Use HTTPS/WSS connection (default)")
+    parser.add_argument("--no-ssl", action="store_true", help="Disable HTTPS/WSS")
     parser.add_argument("--headless-test", action="store_true", help="Run protocol smoke test and exit")
     parser.add_argument("--timeout", type=float, default=3.5, help="Timeout seconds for --headless-test")
     args = parser.parse_args()
 
     parsed_host = ""
-    use_ssl = args.ssl
+    use_ssl = not args.no_ssl
     if args.host:
         parsed_host, ssl_hint = parse_host_arg(args.host)
         if ssl_hint is not None:

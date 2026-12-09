@@ -31,6 +31,7 @@ class ViewerSession:
         self.supports_h264 = supports_h264
         self.accepted = accepted
         self.latest_frame: Optional[bytes] = None
+        self.tile_queue: List[bytes] = []
         self.needs_keyframe: bool = False
         self.frame_event = asyncio.Event()
         self.sender_task: Optional[asyncio.Task] = None
@@ -40,14 +41,14 @@ class ViewerSession:
 
     def enqueue_frame(self, frame_bytes: bytes, codec: int, is_keyframe: bool) -> bool:
         """
-        Places frame in 1-slot mailbox.
-        Returns True if the caller should request a fresh H.264 IDR keyframe from the agent.
+        Places frame in bounded low-latency mailbox.
+        Returns True if the caller should request a fresh keyframe from the agent.
         """
         if not self.accepted or self.closed:
             return False
 
         request_idr = False
-        if codec in (CODEC_H264, CODEC_TILE_BATCH):
+        if codec == CODEC_H264:
             if self.needs_keyframe:
                 if not is_keyframe:
                     self.frames_dropped += 1
@@ -55,17 +56,28 @@ class ViewerSession:
                 self.needs_keyframe = False
 
             if self.latest_frame is not None:
-                # Viewer is falling behind on delta stream — drop queued frame and demand keyframe
+                # Viewer is falling behind on H.264 stream — drop queued delta and demand IDR
                 self.frames_dropped += 1
                 if not is_keyframe:
                     self.latest_frame = None
                     self.needs_keyframe = True
                     return True
-        else:
-            if self.latest_frame is not None:
+            self.tile_queue.clear()
+            self.latest_frame = frame_bytes
+        elif codec == CODEC_TILE_BATCH:
+            # Never blackout tile batches for 400ms; buffer up to 4 deltas in order
+            if len(self.tile_queue) >= 4:
+                self.tile_queue.pop(0)
                 self.frames_dropped += 1
+                request_idr = True
+            self.tile_queue.append(frame_bytes)
+        else:
+            # Full JPEG/WebP frame supersedes any older full frame or queued tiles
+            if self.latest_frame is not None or self.tile_queue:
+                self.frames_dropped += 1
+            self.tile_queue.clear()
+            self.latest_frame = frame_bytes
 
-        self.latest_frame = frame_bytes
         self.frame_event.set()
         return request_idr
 
@@ -80,7 +92,7 @@ class ScreenSessionRoom:
         self.paused_by_runner: bool = False
         self.local_input_yield: bool = False
         self.active_codec: str = "jpeg"
-        self.active_preset: str = "crisp"
+        self.active_preset: str = "smooth"
         self.active_display: int = 0
         self.active_roi: Optional[Dict[str, float]] = None
         self.viewers: Dict[WebSocket, ViewerSession] = {}
@@ -199,7 +211,7 @@ class ScreenConnectionHub:
                 "displays": [],
                 "codecs": [],
                 "active_codec": "jpeg",
-                "active_preset": "crisp",
+                "active_preset": "smooth",
                 "active_display": 0,
                 "active_roi": None,
                 "viewer_count": 0,
@@ -231,16 +243,21 @@ class ScreenConnectionHub:
             while not viewer.closed:
                 await viewer.frame_event.wait()
                 viewer.frame_event.clear()
-                frame = viewer.latest_frame
-                viewer.latest_frame = None
-                if frame is None or not viewer.accepted or viewer.closed:
-                    continue
-                try:
-                    await viewer.ws.send_bytes(frame)
-                    viewer.frames_sent += 1
-                except Exception:
-                    viewer.closed = True
-                    break
+                while not viewer.closed and viewer.accepted:
+                    frame: Optional[bytes] = None
+                    if viewer.latest_frame is not None:
+                        frame = viewer.latest_frame
+                        viewer.latest_frame = None
+                    elif viewer.tile_queue:
+                        frame = viewer.tile_queue.pop(0)
+                    else:
+                        break
+                    try:
+                        await viewer.ws.send_bytes(frame)
+                        viewer.frames_sent += 1
+                    except Exception:
+                        viewer.closed = True
+                        break
         except asyncio.CancelledError:
             pass
 
@@ -377,6 +394,10 @@ class ScreenConnectionHub:
 
         if not room.has_agent and not room.viewers:
             self.rooms.pop(room.session_code, None)
+            from server.ws.hub import hub
+            main_room = hub.get_room(room.session_code)
+            if main_room and not main_room.participants:
+                hub.rooms.pop(room.session_code, None)
 
     async def _accept_share(
         self,
@@ -391,7 +412,9 @@ class ScreenConnectionHub:
         viewer.accepted = True
         viewer.needs_keyframe = True
 
-        if preset in ("crisp", "smooth", "low_bw"):
+        if preset == "low_bw":
+            preset = "bw"
+        if preset in ("crisp", "smooth", "bw"):
             room.active_preset = preset
         if isinstance(display_idx, int) and display_idx >= 0:
             room.active_display = display_idx
@@ -619,7 +642,9 @@ class ScreenConnectionHub:
         elif msg_type == "configure_stream":
             changed = False
             preset = data.get("preset")
-            if preset in ("crisp", "smooth", "low_bw") and preset != room.active_preset:
+            if preset == "low_bw":
+                preset = "bw"
+            if preset in ("crisp", "smooth", "bw") and preset != room.active_preset:
                 room.active_preset = preset
                 changed = True
             display_idx = data.get("display_idx")

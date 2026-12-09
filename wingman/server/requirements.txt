@@ -10,3 +10,4 @@ qrcode>=7.4
 google-genai>=0.1.0
 deepgram-sdk>=3.0.0
 pillow>=10.0.0
+cryptography>=42.0.0

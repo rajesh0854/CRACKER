@@ -103,8 +103,11 @@ export interface Participant {
 }
 
 export interface ActiveRunnerSession {
+  runner_id?: string;
   session_code: string;
+  runner_name?: string;
   runner_os: string;
+  overlay_connected?: boolean;
   runner_connected: boolean;
   wingmen_count: number;
   participants_count: number;
@@ -114,7 +117,7 @@ export interface ActiveRunnerSession {
   created_at?: number;
 }
 
-export type ScreenQualityPreset = 'crisp' | 'smooth' | 'low_bw';
+export type ScreenQualityPreset = 'smooth' | 'bw' | 'crisp' | 'low_bw';
 
 export interface ScreenDisplayInfo {
   id: number;

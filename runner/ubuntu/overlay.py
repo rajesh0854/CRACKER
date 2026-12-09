@@ -14,8 +14,10 @@ import array
 import asyncio
 import base64
 import ctypes
+import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -166,14 +168,32 @@ def discover_wingman_hub(timeout: float = 3.0) -> Optional[Tuple[str, bool]]:
                 pass
 
 
-def register_session_http(host: str, use_ssl: bool) -> Tuple[Optional[str], bool]:
+def get_deterministic_runner_id() -> str:
+    """Computes a stable per-machine runner_id shared identically by Overlay & Screen Agent."""
+    host = re.sub(r"[^A-Za-z0-9]+", "-", socket.gethostname()).strip("-").upper()[:16] or "UBUNTU"
+    mid = ""
+    for p in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            if os.path.exists(p):
+                mid = Path(p).read_text(encoding="utf-8").strip()
+                if mid:
+                    break
+        except Exception:
+            pass
+    suffix = hashlib.sha256(f"{host}:{mid}:{os.getuid()}".encode("utf-8")).hexdigest()[:4].upper()
+    return f"UBUNTU-{host}-{suffix}"
+
+
+def register_session_http(host: str, use_ssl: bool, runner_id: str) -> Tuple[Optional[str], bool]:
     attempts = [use_ssl, not use_ssl]
+    friendly_name = f"{socket.gethostname()} (Ubuntu)"
     for idx, try_ssl in enumerate(attempts):
         scheme = "https" if try_ssl else "http"
         url = f"{scheme}://{host}/api/sessions/register"
         payload = json.dumps({
+            "runner_id": runner_id,
             "runner_os": "ubuntu",
-            "runner_name": "Runner (Ubuntu)",
+            "runner_name": friendly_name,
             "protocol": scheme,
         }).encode("utf-8")
         req = urllib.request.Request(
@@ -187,7 +207,7 @@ def register_session_http(host: str, use_ssl: bool) -> Tuple[Optional[str], bool
             with urllib.request.urlopen(req, timeout=5.0, context=ctx) as resp:
                 if 200 <= resp.status < 300:
                     data = json.loads(resp.read().decode("utf-8"))
-                    code = str(data.get("session_code", "")).strip().upper()
+                    code = str(data.get("runner_id") or data.get("session_code") or runner_id).strip().upper()
                     if code:
                         return code, try_ssl
         except Exception:
@@ -387,7 +407,7 @@ class RunnerCore:
     ):
         self.explicit_host = bool(host)
         self.server_host = host
-        self.session_code = session_code.upper() if session_code else ""
+        self.session_code = session_code.strip().upper() if session_code else get_deterministic_runner_id()
         self.use_ssl = use_ssl
         self.no_cache = no_cache
         self.quiet = quiet
@@ -454,7 +474,7 @@ class RunnerCore:
     def _resolve_hub_and_code(self) -> bool:
         while not self._stop_event.is_set():
             if not self.server_host:
-                self.on_status("Searching for Wingman Hub on WiFi...\nStart Wingman Hub (./wingman/start.sh) or launch with --host <wingman-ip>:8420")
+                self.on_status("Searching for Wingman Hub on WiFi...\nStart Wingman Hub (./wingman.sh) or launch with ./runner.sh start --host <wingman-ip>:8420")
                 found = discover_wingman_hub(timeout=3.0)
                 if found:
                     self.server_host, self.use_ssl = found
@@ -467,32 +487,27 @@ class RunnerCore:
                         time.sleep(1.5)
                         continue
 
-            if not self.session_code:
-                self.on_status(f"Registering Runner session with Wingman Hub ({self.server_host})...")
-                code, resolved_ssl = register_session_http(self.server_host, self.use_ssl)
-                if code:
-                    self.session_code = code
-                    self.use_ssl = resolved_ssl
-                    save_cached_host(self.server_host, self.use_ssl, self.no_cache)
-                    save_active_session(self.session_code, self.server_host, self.use_ssl, self.no_cache)
-                    scheme = "https" if self.use_ssl else "http"
-                    self._log("==================================================")
-                    self._log(f" ✅ SESSION REGISTERED | RUNNER CODE: {self.session_code}")
-                    self._log(f"    Hub: {scheme}://{self.server_host}")
-                    self._log("==================================================")
-                    self.on_code(self.session_code)
-                    return True
-                else:
-                    if not self.explicit_host:
-                        self.server_host = ""
-                    else:
-                        self.on_status(f"Cannot reach Wingman Hub at {self.server_host}. Retrying...")
-                    time.sleep(3.0)
-                    continue
-            else:
+            self.on_status(f"Registering Runner with Wingman Hub ({self.server_host})...")
+            code, resolved_ssl = register_session_http(self.server_host, self.use_ssl, self.session_code)
+            if code:
+                self.session_code = code
+                self.use_ssl = resolved_ssl
+                save_cached_host(self.server_host, self.use_ssl, self.no_cache)
                 save_active_session(self.session_code, self.server_host, self.use_ssl, self.no_cache)
+                scheme = "https" if self.use_ssl else "http"
+                self._log("==================================================")
+                self._log(f" ✅ RUNNER ONLINE | ID: {self.session_code}")
+                self._log(f"    Hub: {scheme}://{self.server_host}")
+                self._log("==================================================")
                 self.on_code(self.session_code)
                 return True
+            else:
+                if not self.explicit_host:
+                    self.server_host = ""
+                else:
+                    self.on_status(f"Cannot reach Wingman Hub at {self.server_host}. Retrying...")
+                time.sleep(3.0)
+                continue
         return False
 
     def _run_thread(self) -> None:
@@ -708,10 +723,9 @@ class UbuntuStealthOverlay:
         header.get_style_context().add_class("cracker-header")
         self.header_eb.add(header)
 
-        self.code_btn = Gtk.Button(label="CODE: ----")
-        self.code_btn.get_style_context().add_class("code-btn")
-        self.code_btn.connect("clicked", self._on_copy_code)
-        header.pack_start(self.code_btn, False, False, 0)
+        self.code_btn = Gtk.Button(label="")
+        self.code_btn.set_no_show_all(True)
+        self.code_btn.hide()
 
         self.presence_lbl = Gtk.Label(label="SCAN")
         self.presence_lbl.get_style_context().add_class("presence-scan")
@@ -1185,9 +1199,8 @@ class UbuntuStealthOverlay:
             full = self.status_banner
         elif not self.wingman_online:
             full = (
-                f"Overlay ready.\n"
-                f"Code: [ {self.session_code} ]\n"
-                f"Control via ./ctl.sh (toggle-hide | toggle-ghost | toggle-header | scroll-up | scroll-down)"
+                "Overlay ready. Waiting for Wingman to connect...\n"
+                "Click this Runner in Wingman Hub to start."
             )
         else:
             full = "Wingman connected! Live answers will stream here."
@@ -1261,20 +1274,22 @@ def run_headless_test(host: str, session_code: str, use_ssl: bool, timeout_sec: 
 def main() -> None:
     parser = argparse.ArgumentParser(description="CRACKER Standalone Ubuntu Runner")
     parser.add_argument("--host", default="", help="Optional Wingman Hub host:port or URL")
-    parser.add_argument("--session", default="", help="Optional 4-digit session code")
+    parser.add_argument("--runner-id", dest="session", default="", help="Optional deterministic runner ID")
+    parser.add_argument("--session", dest="session", default="", help="Alias for --runner-id")
     parser.add_argument("--opacity", type=float, default=0.88, help="Overlay opacity (0.20 to 1.0)")
     parser.add_argument("--mic", action="store_true", help="Auto-start audio streaming on launch")
     parser.add_argument("--audio", choices=["both", "sys", "mic"], default="both", help="Audio source: both (system+mic), sys (output monitor), or mic")
     parser.add_argument("--auto-ghost", action="store_true", help="Automatically enable click-through when Wingman connects")
     parser.add_argument("--quiet", action="store_true", help="Suppress stdout logs")
-    parser.add_argument("--no-cache", action="store_true", help="Do not read/write ~/.cracker-runner.json")
-    parser.add_argument("--ssl", action="store_true", help="Prefer HTTPS/WSS connection")
+    parser.add_argument("--no-cache", action="store_true", help="Do not read/write runtime host cache")
+    parser.add_argument("--ssl", action="store_true", default=True, help="Use HTTPS/WSS connection (default)")
+    parser.add_argument("--no-ssl", action="store_true", help="Disable HTTPS/WSS")
     parser.add_argument("--headless-test", action="store_true", help="Run headless protocol smoke test without GUI")
     parser.add_argument("--timeout", type=float, default=5.0, help="Timeout seconds for --headless-test")
     args = parser.parse_args()
 
     parsed_host = ""
-    use_ssl = args.ssl
+    use_ssl = not args.no_ssl
     if args.host:
         parsed_host, ssl_hint = parse_host_arg(args.host)
         if ssl_hint is not None:

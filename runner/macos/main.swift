@@ -454,7 +454,7 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
     var useSystemAudio: Bool = false
     var opacity: CGFloat = 0.88
     var autoStartMic: Bool = false
-    var useSSL: Bool = false
+    var useSSL: Bool = true
     var hasToggledSSLRetry: Bool = false
     var hasConnectedSuccessfully: Bool = false
     var urlSessionDelegate = SelfSignedTrustDelegate()
@@ -526,7 +526,7 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
         } else if sessionCode.isEmpty {
             defaultPrompt = "Registering session with Wingman Hub (\(serverHost))..."
         } else if !wingmanOnline {
-            defaultPrompt = "Overlay ready.\nCode: [ \(sessionCode) ]\nHotkeys: Ctrl+Opt+Space (Hide) • Ctrl+Opt+G (Ghost) • Ctrl+Opt+↑/↓ (Scroll) • Ctrl+Opt+H (Minimal)"
+            defaultPrompt = "Overlay ready. Waiting for Wingman to connect...\nHotkeys: Ctrl+Opt+Space (Hide) • Ctrl+Opt+G (Ghost) • Ctrl+Opt+↑/↓ (Scroll) • Ctrl+Opt+H (Minimal)"
         } else {
             defaultPrompt = "Wingman connected! Live answers will stream here."
         }
@@ -543,7 +543,7 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func updateHeaderBadges() {
-        codeButton.title = sessionCode.isEmpty ? "CODE: ----" : "CODE: \(sessionCode)"
+        codeButton.isHidden = true
         if wingmanOnline {
             presenceLabel.stringValue = "LIVE"
             presenceLabel.textColor = NSColor(calibratedRed: 0.2, green: 0.92, blue: 0.55, alpha: 1.0)
@@ -599,8 +599,10 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
         for i in 0..<args.count {
-            if args[i] == "--session" && i + 1 < args.count {
+            if (args[i] == "--session" || args[i] == "--runner-id") && i + 1 < args.count {
                 sessionCode = args[i + 1].uppercased()
+            } else if args[i] == "--no-ssl" {
+                useSSL = false
             } else if args[i] == "--host" && i + 1 < args.count {
                 let parsed = parseHostArgument(args[i + 1])
                 serverHost = parsed.host
@@ -681,6 +683,13 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
         log("   Ctrl+Opt+1..5  : Quick Signals")
         log("==================================================")
 
+        if sessionCode.isEmpty {
+            let rawHost = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+            let cleanHost = rawHost.uppercased().replacingOccurrences(of: "[^A-Z0-9]+", with: "-", options: .regularExpression).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            let prefix = cleanHost.isEmpty ? "MAC" : String(cleanHost.prefix(16))
+            sessionCode = "MACOS-\(prefix)-\(getuid())"
+        }
+
         if explicitHost && !serverHost.isEmpty {
             startSessionWithHost(serverHost, ssl: useSSL)
         } else {
@@ -711,7 +720,7 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
                 timer.invalidate()
                 self.startSessionWithHost(cached.host, ssl: cached.ssl)
             } else {
-                self.statusBannerText = "Searching for Wingman Hub on WiFi...\nStart Wingman Hub (./wingman/start.sh) or launch with --host <wingman-ip>:8420"
+                self.statusBannerText = "Searching for Wingman Hub on WiFi...\nStart Wingman Hub (./wingman.sh) or launch with ./runner.sh start --host <wingman-ip>:8420"
                 self.updateDisplayText()
             }
         }
@@ -739,8 +748,9 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 5.0
         let body: [String: Any] = [
+            "runner_id": sessionCode,
             "runner_os": "macos",
-            "runner_name": "Runner (macOS)",
+            "runner_name": "\(Host.current().localizedName ?? "macOS") (macOS)",
             "protocol": scheme
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)

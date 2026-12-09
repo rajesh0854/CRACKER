@@ -382,8 +382,10 @@ class UbuntuInputInjector:
         self,
         local_priority: bool = True,
         on_local_yield: Optional[Callable[[bool], None]] = None,
+        wayland_portal: Any = None,
     ):
         session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
+        self._portal = wayland_portal
         self._x11 = _X11Backend()
         self._uinput: Optional[_UInputBackend] = None
         if session_type == "wayland" or not self._x11.available:
@@ -397,6 +399,8 @@ class UbuntuInputInjector:
         self._pressed_x11_buttons: Set[int] = set()
         self._pressed_uinput_keys: Set[int] = set()
         self._pressed_uinput_buttons: Set[str] = set()
+        self._pressed_portal_keys: Set[int] = set()
+        self._pressed_portal_buttons: Set[str] = set()
 
         self._last_injected_pos: Optional[Tuple[int, int]] = None
         self._last_injected_ts: float = 0.0
@@ -408,12 +412,16 @@ class UbuntuInputInjector:
 
     @property
     def backend_name(self) -> str:
+        if self._portal is not None and self._portal.can_input:
+            return "portal"
         if self._x11.available and os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland":
             return "xtest"
         if self._uinput and self._uinput.available:
             return "uinput"
         if self._x11.available:
             return "xtest"
+        if self._portal is not None and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
+            return "portal_pending"
         return "none"
 
     @property
@@ -436,8 +444,8 @@ class UbuntuInputInjector:
             self._uinput.close()
 
     def _check_local_priority(self) -> bool:
-        """Returns True if local Runner mouse movement should briefly take priority."""
-        if not self.local_priority or not self._x11.available:
+        """Returns True if local Runner mouse movement should briefly take priority (never during active remote sweep)."""
+        if not self.local_priority or not self._x11.available or self.backend_name == "portal":
             return False
         now = time.time()
         if now < self._yield_until:
@@ -446,13 +454,15 @@ class UbuntuInputInjector:
             self._yield_active = False
             self.on_local_yield(False)
 
-        if self._last_injected_pos and (now - self._last_injected_ts) < 2.0:
+        # Only check for local physical mouse takeover when remote input has paused >180ms
+        dt = now - self._last_injected_ts
+        if self._last_injected_pos and 0.18 < dt < 2.0:
             cur = self._x11.get_pointer_pos()
             if cur is not None:
                 dx = abs(cur[0] - self._last_injected_pos[0])
                 dy = abs(cur[1] - self._last_injected_pos[1])
-                if dx > 42 or dy > 42:
-                    self._yield_until = now + 1.5
+                if dx > 60 or dy > 60:
+                    self._yield_until = now + 0.35
                     self._yield_active = True
                     self._last_injected_pos = None
                     self.on_local_yield(True)
@@ -493,7 +503,12 @@ class UbuntuInputInjector:
                 return
             nx = float(msg.get("nx", 0.0))
             ny = float(msg.get("ny", 0.0))
-            if self.backend_name == "uinput" and self._uinput:
+            if self.backend_name == "portal" and self._portal:
+                if roi:
+                    nx = float(roi.get("nx", 0.0)) + nx * float(roi.get("nw", 1.0))
+                    ny = float(roi.get("ny", 0.0)) + ny * float(roi.get("nh", 1.0))
+                self._portal.move_pointer_abs(nx, ny)
+            elif self.backend_name == "uinput" and self._uinput:
                 if roi:
                     nx = float(roi.get("nx", 0.0)) + nx * float(roi.get("nw", 1.0))
                     ny = float(roi.get("ny", 0.0)) + ny * float(roi.get("nh", 1.0))
@@ -512,7 +527,13 @@ class UbuntuInputInjector:
             is_down = action == "down"
 
             if nx is not None and ny is not None:
-                if self.backend_name == "uinput" and self._uinput:
+                if self.backend_name == "portal" and self._portal:
+                    fnx, fny = float(nx), float(ny)
+                    if roi:
+                        fnx = float(roi.get("nx", 0.0)) + fnx * float(roi.get("nw", 1.0))
+                        fny = float(roi.get("ny", 0.0)) + fny * float(roi.get("nh", 1.0))
+                    self._portal.move_pointer_abs(fnx, fny)
+                elif self.backend_name == "uinput" and self._uinput:
                     fnx, fny = float(nx), float(ny)
                     if roi:
                         fnx = float(roi.get("nx", 0.0)) + fnx * float(roi.get("nw", 1.0))
@@ -524,7 +545,13 @@ class UbuntuInputInjector:
                     self._last_injected_pos = (x, y)
                     self._last_injected_ts = time.time()
 
-            if self.backend_name == "uinput" and self._uinput:
+            if self.backend_name == "portal" and self._portal:
+                self._portal.mouse_button(button, is_down)
+                if is_down:
+                    self._pressed_portal_buttons.add(button)
+                else:
+                    self._pressed_portal_buttons.discard(button)
+            elif self.backend_name == "uinput" and self._uinput:
                 self._uinput.mouse_button(button, is_down)
                 if is_down:
                     self._pressed_uinput_buttons.add(button)
@@ -543,18 +570,27 @@ class UbuntuInputInjector:
             dy = float(msg.get("dy", 0.0))
             nx = msg.get("nx")
             ny = msg.get("ny")
-            if nx is not None and ny is not None and self.backend_name == "xtest":
-                x, y = self._map_coords(float(nx), float(ny), display, roi)
-                self._x11.move_mouse(x, y)
-                self._last_injected_pos = (x, y)
-                self._last_injected_ts = time.time()
+            if nx is not None and ny is not None:
+                if self.backend_name == "portal" and self._portal:
+                    fnx, fny = float(nx), float(ny)
+                    if roi:
+                        fnx = float(roi.get("nx", 0.0)) + fnx * float(roi.get("nw", 1.0))
+                        fny = float(roi.get("ny", 0.0)) + fny * float(roi.get("nh", 1.0))
+                    self._portal.move_pointer_abs(fnx, fny)
+                elif self.backend_name == "xtest":
+                    x, y = self._map_coords(float(nx), float(ny), display, roi)
+                    self._x11.move_mouse(x, y)
+                    self._last_injected_pos = (x, y)
+                    self._last_injected_ts = time.time()
 
             steps_y = max(-6, min(6, int(round(dy / 40.0)))) if abs(dy) >= 1 else 0
             if dy != 0 and steps_y == 0:
                 steps_y = 1 if dy > 0 else -1
             steps_x = max(-6, min(6, int(round(dx / 40.0)))) if abs(dx) >= 1 else 0
 
-            if self.backend_name == "uinput" and self._uinput:
+            if self.backend_name == "portal" and self._portal:
+                self._portal.scroll(steps_x, steps_y)
+            elif self.backend_name == "uinput" and self._uinput:
                 self._uinput.scroll(steps_x, -steps_y)
             else:
                 # X11 buttons: 4=up, 5=down, 6=left, 7=right
@@ -575,13 +611,22 @@ class UbuntuInputInjector:
             action = str(msg.get("action", "down")).lower()
             is_down = action == "down"
             smart_shortcuts = bool(msg.get("smart_shortcuts", True))
-            mods = msg.get("mods") or {}
 
             # Smart cross-OS shortcut translation: macOS Wingman Meta -> Linux Ctrl
             if smart_shortcuts and dom_code in ("MetaLeft", "MetaRight"):
                 dom_code = "ControlLeft" if dom_code == "MetaLeft" else "ControlRight"
 
-            if self.backend_name == "uinput" and self._uinput:
+            if self.backend_name == "portal" and self._portal:
+                ks = DOM_CODE_TO_X11_KEYSYM.get(dom_code, 0)
+                if not ks and len(key_str) == 1:
+                    ks = ord(key_str)
+                if ks:
+                    self._portal.key_keysym(ks, is_down)
+                    if is_down:
+                        self._pressed_portal_keys.add(ks)
+                    else:
+                        self._pressed_portal_keys.discard(ks)
+            elif self.backend_name == "uinput" and self._uinput:
                 ev_code = self._uinput.dom_code_to_evdev(dom_code)
                 if ev_code is not None:
                     self._uinput.key_event(ev_code, is_down)

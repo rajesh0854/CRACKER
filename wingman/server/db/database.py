@@ -237,7 +237,14 @@ class DatabaseManager:
             return
         try:
             self.conn.execute(
-                "INSERT INTO sessions (id, session_code, network_info) VALUES (?, ?, ?)",
+                """
+                INSERT INTO sessions (id, session_code, network_info, status)
+                VALUES (?, ?, ?, 'active')
+                ON CONFLICT (session_code) DO UPDATE SET
+                    status = 'active',
+                    ended_at = NULL,
+                    network_info = excluded.network_info
+                """,
                 [session_id, session_code.upper(), network_info]
             )
         except Exception as e:

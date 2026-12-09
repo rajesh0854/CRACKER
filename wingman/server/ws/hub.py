@@ -16,6 +16,7 @@ class SessionRoom:
         self.audio_listeners: Set[WebSocket] = set()
         self.participants: Dict[WebSocket, Dict[str, str]] = {} # ws -> {role, name, id, os}
         self.runner_os: str = ""
+        self.runner_name: str = ""
         self.created_at: float = time.time()
         self.message_history: List[Dict[str, Any]] = []
         self.transcription_log: List[Dict[str, Any]] = []
@@ -91,11 +92,15 @@ class SessionRoom:
             self.runners.add(ws)
             if clean_os:
                 self.runner_os = clean_os
+            if name:
+                self.runner_name = name
         elif role == "overlay":
             self.overlays.add(ws)
             self.runners.add(ws) # Overlay behaves as a runner display
             if clean_os:
                 self.runner_os = clean_os
+            if name:
+                self.runner_name = name
         else:
             self.wingmen.add(ws)
         return participant_id
@@ -178,6 +183,17 @@ class ConnectionHub:
     async def handle_connect(self, ws: WebSocket, session_code: str, role: str, name: str, os_name: str = ""):
         await ws.accept()
         room = self.get_or_create_room(session_code)
+
+        # Replace any stale overlay socket for the same runner_id so restarts never duplicate runners
+        if role == "overlay":
+            for old_ws in list(room.overlays):
+                if old_ws is not ws:
+                    room.remove_participant(old_ws)
+                    try:
+                        await old_ws.close(code=1000, reason="Replaced by new overlay connection")
+                    except Exception:
+                        pass
+
         pid = room.add_participant(ws, role, name, os_name=os_name)
         
         print(f"[WebSocket] Connected: {role} '{name}' ({os_name or 'unknown'}) in session {session_code}")

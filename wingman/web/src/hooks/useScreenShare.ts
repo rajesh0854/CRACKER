@@ -83,9 +83,11 @@ export function useScreenShare({
   const h264CodecStringRef = useRef<string | null>(null);
   const h264DecoderRef = useRef<any>(null);
   const h264ConfiguredRef = useRef<boolean>(false);
+  const h264ConfiguredDimsRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const h264WaitingKeyframeRef = useRef<boolean>(true);
   const imgDecodingRef = useRef<boolean>(false);
   const pendingFrameWorkRef = useRef<(() => Promise<void>) | null>(null);
+  const tileWorkQueueRef = useRef<Array<() => Promise<void>>>([]);
 
   const emitTelemetry = useCallback(() => {
     const snap = { ...telemetryRef.current };
@@ -156,6 +158,7 @@ export function useScreenShare({
       h264DecoderRef.current = null;
     }
     h264ConfiguredRef.current = false;
+    h264ConfiguredDimsRef.current = { w: 0, h: 0 };
     h264WaitingKeyframeRef.current = true;
   }, []);
 
@@ -182,7 +185,8 @@ export function useScreenShare({
         },
       });
     }
-    if (!h264ConfiguredRef.current && h264DecoderRef.current) {
+    const dimsChanged = h264ConfiguredDimsRef.current.w !== width || h264ConfiguredDimsRef.current.h !== height;
+    if ((!h264ConfiguredRef.current || dimsChanged) && h264DecoderRef.current) {
       try {
         h264DecoderRef.current.configure({
           codec: codecStr,
@@ -192,6 +196,7 @@ export function useScreenShare({
           hardwareAcceleration: 'prefer-hardware',
         });
         h264ConfiguredRef.current = true;
+        h264ConfiguredDimsRef.current = { w: width, h: height };
       } catch {
         closeH264Decoder();
         return null;
@@ -200,22 +205,37 @@ export function useScreenShare({
     return h264DecoderRef.current;
   }, [drawFullToCanvas, closeH264Decoder, sendJson]);
 
-  const enqueueImageWork = useCallback((work: () => Promise<void>) => {
+  const enqueueImageWork = useCallback((work: () => Promise<void>, isTileDelta: boolean = false) => {
+    const drainNext = () => {
+      imgDecodingRef.current = false;
+      const fullNext = pendingFrameWorkRef.current;
+      if (fullNext) {
+        pendingFrameWorkRef.current = null;
+        tileWorkQueueRef.current = [];
+        enqueueImageWork(fullNext, false);
+        return;
+      }
+      const tileNext = tileWorkQueueRef.current.shift();
+      if (tileNext) {
+        enqueueImageWork(tileNext, true);
+      }
+    };
+
     if (imgDecodingRef.current) {
-      pendingFrameWorkRef.current = work;
+      if (isTileDelta) {
+        if (tileWorkQueueRef.current.length < 4) {
+          tileWorkQueueRef.current.push(work);
+        }
+      } else {
+        tileWorkQueueRef.current = [];
+        pendingFrameWorkRef.current = work;
+      }
       return;
     }
     imgDecodingRef.current = true;
     work()
       .catch(() => {})
-      .finally(() => {
-        imgDecodingRef.current = false;
-        const next = pendingFrameWorkRef.current;
-        if (next) {
-          pendingFrameWorkRef.current = null;
-          enqueueImageWork(next);
-        }
-      });
+      .finally(drainNext);
   }, []);
 
   const handleBinaryFrame = useCallback((buffer: ArrayBuffer) => {
@@ -314,7 +334,7 @@ export function useScreenShare({
         } finally {
           for (const bm of bitmaps) bm.close();
         }
-      });
+      }, true);
     }
   }, [ensureH264Decoder, enqueueImageWork, drawFullToCanvas, canvasRef, recordRenderedFrame, sendJson]);
 
