@@ -16,6 +16,14 @@ LOG_FILE="$DATA_DIR/wingman.log"
 PORT=8420
 OS_NAME="$(uname -s)"
 
+# Auto-add nvm Node.js to PATH if present and node/npm not already found
+if ! command -v npm >/dev/null 2>&1 && [ -d "$HOME/.nvm/versions/node" ]; then
+    NVM_BIN_DIR="$(ls -d "$HOME/.nvm/versions/node"/*/bin 2>/dev/null | tail -n 1 || true)"
+    if [ -n "$NVM_BIN_DIR" ]; then
+        export PATH="$NVM_BIN_DIR:$PATH"
+    fi
+fi
+
 resolve_python() {
     if [ -x "$WINGMAN_DIR/.venv/bin/python3" ]; then
         echo "$WINGMAN_DIR/.venv/bin/python3"
