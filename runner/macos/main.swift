@@ -686,7 +686,7 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
         log("==================================================")
 
         if sessionCode.isEmpty {
-            let rawHost = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+            let rawHost = ProcessInfo.processInfo.hostName.components(separatedBy: ".").first ?? "MAC"
             let cleanHost = rawHost.uppercased().replacingOccurrences(of: "[^A-Z0-9]+", with: "-", options: .regularExpression).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
             let prefix = cleanHost.isEmpty ? "MAC" : String(cleanHost.prefix(16))
             sessionCode = "MACOS-\(prefix)-\(getuid())"
@@ -744,10 +744,11 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 5.0
+        let shortHost = ProcessInfo.processInfo.hostName.components(separatedBy: ".").first ?? "macOS"
         let body: [String: Any] = [
             "runner_id": sessionCode,
             "runner_os": "macos",
-            "runner_name": "\(Host.current().localizedName ?? "macOS") (macOS)",
+            "runner_name": "\(shortHost) (macOS)",
             "protocol": scheme
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -1167,7 +1168,10 @@ class OverlayAppDelegate: NSObject, NSApplicationDelegate {
     func connectWebSocket() {
         guard !serverHost.isEmpty, !sessionCode.isEmpty else { return }
         let scheme = useSSL ? "wss" : "ws"
-        guard let url = URL(string: "\(scheme)://\(serverHost)/ws/\(sessionCode)/overlay?name=Runner&os=macos") else { return }
+        let shortHost = ProcessInfo.processInfo.hostName.components(separatedBy: ".").first ?? "macOS"
+        let hostName = "\(shortHost) (macOS)"
+        let encodedName = hostName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "macOS"
+        guard let url = URL(string: "\(scheme)://\(serverHost)/ws/\(sessionCode)/overlay?name=\(encodedName)&os=macos") else { return }
         let session = URLSession(configuration: .default, delegate: urlSessionDelegate, delegateQueue: OperationQueue.main)
         webSocketTask = session.webSocketTask(with: url)
         webSocketTask?.resume()

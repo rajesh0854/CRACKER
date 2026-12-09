@@ -141,6 +141,14 @@ cmd_stop() {
         fi
     done
     rm -f "$RUNTIME_DIR/session.json"
+    # Also clean up any orphaned legacy runner processes without PID files
+    if [ "$OS_NAME" = "Darwin" ]; then
+        pkill -f "runner/macos/SystemUIHelper" 2>/dev/null && stopped=1 || true
+        pkill -f "runner/macos/DisplayServicesHelper" 2>/dev/null && stopped=1 || true
+    else
+        pkill -f "runner/ubuntu/overlay.py" 2>/dev/null && stopped=1 || true
+        pkill -f "runner/ubuntu/screen_agent.py" 2>/dev/null && stopped=1 || true
+    fi
     if [ "$stopped" -eq 1 ]; then
         echo "✅ Runner stopped."
     else
@@ -270,7 +278,15 @@ show_menu() {
         read -r choice || { cmd_stop; exit 0; }
         case "$choice" in
             1) cmd_setup ;;
-            2) cmd_start ;;
+            2)
+                printf "Wingman Hub IP:port (press Enter for WiFi auto-discover): "
+                read -r custom_host || custom_host=""
+                if [ -n "$custom_host" ]; then
+                    cmd_start --host "$custom_host"
+                else
+                    cmd_start
+                fi
+                ;;
             3) cmd_stop ;;
             4) cmd_status ;;
             5) cmd_restart ;;

@@ -1274,7 +1274,7 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
 
         // Deterministic per-machine runner_id if not explicitly passed
         if sessionCode.isEmpty {
-            let rawHost = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+            let rawHost = ProcessInfo.processInfo.hostName.components(separatedBy: ".").first ?? "MAC"
             let cleanHost = rawHost.uppercased().replacingOccurrences(of: "[^A-Z0-9]+", with: "-", options: .regularExpression).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
             let prefix = cleanHost.isEmpty ? "MAC" : String(cleanHost.prefix(16))
             sessionCode = "MACOS-\(prefix)-\(getuid())"
@@ -1361,10 +1361,11 @@ class ScreenAgentDelegate: NSObject, NSApplicationDelegate {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 5.0
+        let shortHost = ProcessInfo.processInfo.hostName.components(separatedBy: ".").first ?? "macOS"
         let body: [String: Any] = [
             "runner_id": sessionCode,
             "runner_os": "macos",
-            "runner_name": "\(Host.current().localizedName ?? "macOS") (macOS)",
+            "runner_name": "\(shortHost) (macOS)",
             "protocol": scheme,
             "capabilities": viewOnly ? ["screen"] : ["screen", "control"],
         ]

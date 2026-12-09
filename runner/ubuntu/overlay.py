@@ -541,10 +541,12 @@ class RunnerCore:
             self._loop.close()
 
     async def _ws_loop(self) -> None:
+        import urllib.parse
         fail_count = 0
+        runner_label = urllib.parse.quote(f"{socket.gethostname()} (Ubuntu)")
         while not self._stop_event.is_set():
             scheme = "wss" if self.use_ssl else "ws"
-            ws_url = f"{scheme}://{self.server_host}/ws/{self.session_code}/overlay?name=Runner&os=ubuntu"
+            ws_url = f"{scheme}://{self.server_host}/ws/{self.session_code}/overlay?name={runner_label}&os=ubuntu"
             ssl_ctx = ssl._create_unverified_context() if self.use_ssl else None
             self._log(f"[Overlay WS] Connecting to {ws_url}...")
             try:
